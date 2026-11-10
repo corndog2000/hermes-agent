@@ -17700,13 +17700,16 @@ app.whenReady().then(() => {
   registerPowerResumeListeners()
   keepAwake.restore()
   void minimizeToTray.start()
-  // ToolHost: honor the persisted toggle without blocking boot. The resolver
-  // and the store read are cheap; a machine without a python simply settles at
-  // 'unconfigured' and the settings panel offers the lever to retry.
+  // ToolHost: honor the persisted toggle without blocking boot. The LOCALRUN_*
+  // env is published unconditionally — a toggle-on later must not spawn a
+  // child that missed the persisted URL/token. A machine without a python
+  // simply settles at 'unconfigured'; the settings panel offers the lever.
+  applyToolhostEnv()
+
   if (toolhostConfig().enabled) {
-    applyToolhostEnv()
     void toolhostSupervisor.setEnabled(true)
   }
+
   mainProcessLagWatchdog.start()
   f12Blocked = readPersistedDisableF12()
   // Before the first profile read: a remembered local profile this HERMES_HOME
