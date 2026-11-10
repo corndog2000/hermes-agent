@@ -145,6 +145,20 @@ def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeyp
             {"code": "print(6 * 7)"}, task_id="e2e", session_id="session-e2e")
         assert "42" in code
 
+        # Process group: background terminal + process_manage on the device's registry.
+        bg_cmd = "sleep 30" if sys.platform != "win32" else "ping -n 30 127.0.0.1"
+        bg_raw = ctx.tools["terminal"]["handler"](
+            {"command": bg_cmd, "background": True}, task_id="e2e", session_id="session-e2e")
+        bg = json.loads(bg_raw)
+        proc_id = bg.get("session_id") or bg.get("process", {}).get("session_id") or ""
+        assert proc_id, f"background spawn returned no session id: {bg_raw[:200]}"
+        poll = json.loads(ctx.tools["process_manage"]["handler"](
+            {"action": "poll", "session_id": proc_id}, task_id="e2e", session_id="session-e2e"))
+        assert poll.get("status") in {"running", "exited"}
+        kill = json.loads(ctx.tools["process_manage"]["handler"](
+            {"action": "kill", "session_id": proc_id}, task_id="e2e", session_id="session-e2e"))
+        assert kill.get("ok", True) is True and "error" not in kill or kill.get("ok") is not False
+
         audit = [a for a in host.audit() if a.get("kind") == "tool"]
         assert any(a["device_id"] == "e2e-device" and a["ok"] for a in audit)
 

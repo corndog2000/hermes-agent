@@ -14,7 +14,7 @@ import sys
 logger = logging.getLogger("toolhost")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     from . import __version__
     from .client import ToolhostClient
     from .config import ConfigError, from_env, log_config

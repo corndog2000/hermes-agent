@@ -10,7 +10,9 @@ from __future__ import annotations
 try:
     import protocol
 except ImportError:  # pragma: no cover - depends on launch PYTHONPATH
-    from . import protocol  # type: ignore[no-redef]
+    # Loaded as a subpackage of the plugin dir (no plugin dir on PYTHONPATH):
+    # protocol.py sits one level up, in the plugin package.
+    from .. import protocol  # type: ignore[no-redef]
 
 FrameError = protocol.FrameError
 MAX_FRAME_BYTES = protocol.MAX_FRAME_BYTES
