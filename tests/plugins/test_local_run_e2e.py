@@ -140,6 +140,11 @@ def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeyp
         parsed = json.loads(out)
         assert parsed["exit_code"] == 0 and "toolhost-e2e-ok" in parsed["output"]
 
+        # Code-execution group round-trips on the same channel.
+        code = ctx.tools["execute_code"]["handler"](
+            {"code": "print(6 * 7)"}, task_id="e2e", session_id="session-e2e")
+        assert "42" in code
+
         audit = [a for a in host.audit() if a.get("kind") == "tool"]
         assert any(a["device_id"] == "e2e-device" and a["ok"] for a in audit)
 
