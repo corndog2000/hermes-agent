@@ -1,0 +1,303 @@
+import { type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import { type ToolhostRuntime } from './toolhost-runtime'
+import { createToolhostSupervisor, type ToolhostStatus } from './toolhost-supervisor'
+
+interface FakeChild {
+  pid: number
+  kill: ReturnType<typeof vi.fn>
+  stdout: Readable
+  stderr: Readable
+  exit: (code: number | null, signal?: string | null) => void
+  emitError: (error: Error) => void
+  once: (event: string, listener: () => void) => void
+  on: (event: string, listener: (...args: unknown[]) => void) => void
+  emit: (event: string, ...args: unknown[]) => boolean
+  exitCode: number | null
+  signalCode: string | null
+}
+
+interface Harness {
+  children: FakeChild[]
+  spawn: ReturnType<typeof vi.fn>
+  logs: string[]
+  statuses: ToolhostStatus[]
+  supervisor: ReturnType<typeof createToolhostSupervisor>
+}
+
+const RUNTIME: ToolhostRuntime = {
+  args: ['-m', 'toolhost'],
+  command: '/venv/bin/python',
+  env: { PYTHONPATH: '/repo/plugins/local-run:/repo' },
+  label: 'checkout toolhost at /repo'
+}
+
+function makeChild(pid: number): FakeChild {
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null,
+    kill: vi.fn(),
+    pid,
+    signalCode: null,
+    stdout: new Readable({ read() {} }),
+    stderr: new Readable({ read() {} })
+  }) as unknown as FakeChild
+
+  child.exit = (code, signal = null) => {
+    child.exitCode = code
+    child.signalCode = signal
+    child.emit('exit', code, signal)
+  }
+
+  child.emitError = (error: Error) => child.emit('error', error)
+
+  return child
+}
+
+function harness(overrides: Partial<Parameters<typeof createToolhostSupervisor>[0]> = {}): Harness {
+  const children: FakeChild[] = []
+  const logs: string[] = []
+  const statuses: ToolhostStatus[] = []
+  let pid = 1000
+
+  const spawn = vi.fn((): ChildProcess => {
+    const child = makeChild(++pid)
+
+    children.push(child)
+
+    return child as unknown as ChildProcess
+  })
+
+  const supervisor = createToolhostSupervisor({
+    env: { LOCALRUN_TOKEN: 'tok', LOCALRUN_WS_URL: 'wss://gw/ws', LOCALRUN_DEVICE_NAME: 'laptop' },
+    log: message => logs.push(message),
+    platform: 'linux',
+    resolveRuntime: async () => RUNTIME,
+    spawn,
+    onStatus: status => statuses.push(status),
+    ...overrides
+  })
+
+  return { children, logs, spawn, statuses, supervisor }
+}
+
+describe('toolhost supervisor', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('spawns once per enable and never double-spawns', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    await h.supervisor.start()
+    await h.supervisor.start()
+
+    expect(h.spawn).toHaveBeenCalledTimes(1)
+    expect(h.spawn.mock.calls[0][0]).toBe('/venv/bin/python')
+    expect(h.spawn.mock.calls[0][1]).toEqual(['-m', 'toolhost'])
+
+    const options = h.spawn.mock.calls[0][2] as SpawnOptions
+
+    expect(options.detached).toBe(true)
+    expect((options.env as Record<string, string>).PYTHONPATH).toBe(RUNTIME.env.PYTHONPATH)
+    expect((options.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws')
+    expect((options.env as Record<string, string>).LOCALRUN_TOKEN).toBe('tok')
+    expect((options.env as Record<string, string>).LOCALRUN_DEVICE_NAME).toBe('laptop')
+  })
+
+  it('reports starting, then running once the child stays alive 2s', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    expect(h.supervisor.getStatus()).toMatchObject({ pid: 1001, state: 'starting' })
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(h.supervisor.getStatus()).toMatchObject({ state: 'running' })
+  })
+
+  it('restarts an unexpectedly exited child with 1s→2s→4s… backoff capped at 60s', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    expect(h.supervisor.getStatus().state).toBe('starting')
+
+    h.children[0].exit(1)
+    expect(h.supervisor.getStatus()).toMatchObject({ attempts: 1, state: 'backoff' })
+    expect(h.supervisor.getStatus().nextRetryAt).not.toBeNull()
+
+    await vi.advanceTimersByTimeAsync(999)
+    expect(h.spawn).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+
+    // The retry cleared backoff state and re-spawned.
+    expect(h.supervisor.getStatus().state).toBe('starting')
+
+    h.children[1].exit(1)
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.spawn).toHaveBeenCalledTimes(3)
+
+    h.children[2].exit(1)
+    await vi.advanceTimersByTimeAsync(3_999)
+    expect(h.spawn).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.spawn).toHaveBeenCalledTimes(4)
+    expect(h.supervisor.getStatus().attempts).toBe(4)
+  })
+
+  it('resets the backoff ladder after a child that lived ≥ 60s', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    h.children[0].exit(1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+
+    // Second child lives past the reset window; its exit restarts at 1s.
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(h.supervisor.getStatus().state).toBe('running')
+    h.children[1].exit(0)
+    expect(h.supervisor.getStatus().state).toBe('backoff')
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(h.spawn).toHaveBeenCalledTimes(3)
+    // Attempts reset too — the machine was healthy, not crash-looping.
+    expect(h.supervisor.getStatus().attempts).toBe(1)
+  })
+
+  it('stops the child (group SIGTERM) on disable and does not restart it', async () => {
+    const signals: Array<{ pgid: number; signal: NodeJS.Signals }> = []
+    let spawned: FakeChild | null = null
+
+    const h = harness({
+      killGroup: (pgid, signal) => {
+        signals.push({ pgid, signal })
+
+        if (pgid < 0) {
+          spawned?.exit(null, 'SIGTERM')
+        }
+      }
+    })
+
+    await h.supervisor.setEnabled(true)
+    spawned = h.children[0]
+    const child = h.children[0]
+    const stopped = h.supervisor.setEnabled(false)
+
+    expect(child.kill).not.toHaveBeenCalled()
+    expect(signals).toEqual([{ pgid: -1001, signal: 'SIGTERM' }])
+    await stopped
+    expect(h.supervisor.getStatus()).toMatchObject({ enabled: false, pid: null, state: 'disabled' })
+
+    // A late timer tick must not resurrect the disabled host.
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(h.spawn).toHaveBeenCalledTimes(1)
+  })
+
+  it('escalates to SIGKILL when the child ignores SIGTERM for 5s', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    const child = h.children[0]
+    const stopped = h.supervisor.stop()
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL')
+    child.exit(null, 'SIGKILL')
+    await stopped
+    expect(h.supervisor.getStatus().pid).toBeNull()
+  })
+
+  it('treats spawn ENOENT as unconfigured and retries no more until re-enable', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    const enoent = Object.assign(new Error('spawn /venv/bin/python ENOENT'), { code: 'ENOENT' })
+
+    h.children[0].emitError(enoent)
+    expect(h.supervisor.getStatus()).toMatchObject({ lastError: expect.stringContaining('ENOENT'), state: 'unconfigured' })
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(h.spawn).toHaveBeenCalledTimes(1)
+
+    // Re-enable re-attempts (the python may have arrived via bootstrap).
+    await h.supervisor.setEnabled(false)
+    await h.supervisor.setEnabled(true)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+  })
+
+  it('stays unconfigured when no runtime resolves, without spawning', async () => {
+    const h = harness({ resolveRuntime: async () => null })
+
+    await h.supervisor.setEnabled(true)
+    expect(h.spawn).not.toHaveBeenCalled()
+    expect(h.supervisor.getStatus()).toMatchObject({
+      lastError: 'no Hermes python runtime found',
+      state: 'unconfigured'
+    })
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(h.spawn).not.toHaveBeenCalled()
+  })
+
+  it('retries after a non-ENOENT spawn error', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    h.children[0].emitError(new Error('EACCES'))
+    expect(h.supervisor.getStatus().state).toBe('backoff')
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+  })
+
+  it('forwards child output lines through the log sink with the [toolhost] prefix', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    h.children[0].stdout.push('connecting to gateway\n')
+    h.children[0].stderr.push('warn: retrying\n')
+    // Stream 'data' lands on the next tick (faked).
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.logs).toContain('[toolhost] connecting to gateway')
+    expect(h.logs).toContain('[toolhost] warn: retrying')
+  })
+
+  it('publishes each distinct state change to onStatus', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    h.children[0].exit(1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(2_000)
+    const disabling = h.supervisor.setEnabled(false)
+
+    h.children[1].exit(null, 'SIGTERM')
+    await disabling
+
+    const states = h.statuses.map(s => s.state)
+
+    expect(states).toContain('starting')
+    expect(states).toContain('backoff')
+    expect(states).toContain('running')
+    expect(states.at(-1)).toBe('disabled')
+  })
+
+  it('wraps spawn options with windowsHide on win32 and spawns non-detached', async () => {
+    const h = harness({ platform: 'win32' })
+
+    await h.supervisor.setEnabled(true)
+    const options = h.spawn.mock.calls[0][2] as SpawnOptions & { windowsHide?: boolean }
+
+    expect(options.windowsHide).toBe(true)
+    expect(options.detached).toBe(false)
+  })
+})

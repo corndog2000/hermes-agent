@@ -8,6 +8,8 @@ import type { HudModifierApi } from '../electron/hud-modifier-types'
 import type { MachineProfile } from '../electron/machine-profile'
 import type { HermesNotification } from '../electron/notification-types'
 import type { KeepAwakeMode } from '../electron/power-save'
+import type { ToolhostConfig } from '../electron/toolhost-config'
+import type { ToolhostStatus } from '../electron/toolhost-supervisor'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
 import type { UpdateRunReport } from '../electron/updater/update-metrics'
 import type { WindowSizeMode } from '../electron/window-size-types'
@@ -435,6 +437,15 @@ declare global {
         get: () => Promise<{ enabled: boolean; available: boolean }>
         set: (on: boolean) => Promise<{ enabled: boolean; available: boolean }>
         onChanged: (callback: (status: { enabled: boolean; available: boolean }) => void) => () => void
+      }
+      /** The machine's ToolHost supervisor (electron/toolhost-supervisor.ts):
+       *  status, the enable toggle, and the gateway WS URL / token fields. */
+      toolhost?: {
+        getConfig: () => Promise<ToolhostConfig>
+        getStatus: () => Promise<ToolhostStatus>
+        setConfig: (patch: { token?: string; wsUrl?: string }) => Promise<ToolhostConfig>
+        setEnabled: (enabled: boolean) => Promise<ToolhostStatus>
+        onStatus: (callback: (status: ToolhostStatus) => void) => () => void
       }
       setDisableF12?: (blocked: boolean) => void
       setF12ShortcutActive?: (active: boolean) => void

@@ -1225,6 +1225,17 @@ export const zhOverrides = {
       minimizeToTrayDesc:
         '最小化窗口或关闭主窗口时，将其隐藏到系统托盘（macOS 上为菜单栏），让 Hermes 继续运行。通过托盘菜单中的“退出 Hermes”或 Cmd+Q 退出。默认关闭，仅适用于此设备。',
       minimizeToTrayUnavailable: '系统托盘不可用。窗口将正常最小化和关闭。关闭此选项后重新开启即可重试。',
+      toolhostTitle: '在此电脑上运行代理工具',
+      toolhostDesc:
+        '在后台运行 Hermes 工具主机，连接到网关并在这台电脑上执行代理工具调用（终端、文件、浏览器）。网关会按会话决定由哪台设备运行工具；当网关指定此设备时才会使用它。',
+      toolhostUnconfigured: '此电脑上未找到 Hermes Python 运行时，工具主机暂时无法启动。',
+      toolhostWsUrlLabel: '网关 WebSocket URL',
+      toolhostTokenLabel: '令牌',
+      toolhostTokenPlaceholder: '网关处插件的令牌',
+      toolhostStateRunning: pid => `运行中（PID ${pid}）— 正在监听网关的工具调用`,
+      toolhostStateStarting: '正在启动…',
+      toolhostStateBackoff: (attempts, lastError) => `正在重启（第 ${attempts} 次）${lastError ? ` — ${lastError}` : ''}`,
+      toolhostStateStopped: '已停止',
       none: '无',
       noneParen: '(无)',
       builtinOnly: '仅内置',
@@ -4028,6 +4039,14 @@ export const zhOverrides = {
       toggleWorkspace: '工作区',
       cacheHitRateTitle: '本会话的提示缓存命中率 — 缓存 token 更便宜，越高越省',
       tokensPerSecondTitle: '每秒输出 token 数，取最近 10 次模型调用的平均值',
+      toolhost: {
+        backoff: '工具主机正在重启',
+        running: '工具主机正在此电脑上运行',
+        starting: '工具主机正在启动',
+        stopped: '工具主机已停止',
+        toggle: '工具主机',
+        unconfigured: '工具主机缺少 Python 运行时'
+      },
       agents: '代理',
       closeAgents: '关闭代理',
       openAgents: '打开代理',

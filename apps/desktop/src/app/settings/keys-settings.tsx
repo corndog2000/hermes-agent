@@ -9,6 +9,7 @@ import { useEnvCredentials } from './env-credentials'
 import { asText } from './helpers'
 import { SettingsContent, SettingsSkeleton } from './primitives'
 import { SettingsProfileScope } from './profile-scope'
+import { ToolhostPanel } from './toolhost-panel'
 import { useDeepLinkHighlight } from './use-deep-link-highlight'
 
 // Sub-views surfaced as sidebar subnav under Tools & Keys (see settings/index.tsx).
@@ -83,6 +84,10 @@ export function KeysSettings({ view }: KeysSettingsProps) {
 
   return (
     <SettingsContent>
+      {/* The machine's ToolHost lives with the tools it serves: a device-side
+          runner, not a per-profile credential — machine-scoped, no profile
+          scope row applies to it. */}
+      {view === 'tools' && <ToolhostPanel />}
       <SettingsProfileScope className="mb-5" />
       {entries.length > 0 ? (
         <div className="grid gap-2">

@@ -586,6 +586,10 @@ import { installSystemCaTrust } from './system-ca'
 import { terminalGatewayTarget } from './terminal-gateway-target'
 import { registerTerminalIpc } from './terminal-ipc'
 import { applyTitleBarOverlay, isHexColor, nativeOverlayWidth, titleBarOverlayOptions } from './titlebar-overlay-width'
+import { readToolhostConfig, type ToolhostConfig } from './toolhost-config'
+import { registerToolhostIpc } from './toolhost-ipc'
+import { resolveToolhostRuntime } from './toolhost-runtime'
+import { createToolhostSupervisor } from './toolhost-supervisor'
 import {
   applyWindowsBackdrop,
   defaultTranslucencyState,
@@ -601,7 +605,7 @@ import {
   windowOpacityFor,
   windowOpacityOptions
 } from './translucency'
-import { uiPreferencesRoot } from './ui-preferences'
+import { uiPreferencesPath, uiPreferencesRoot } from './ui-preferences'
 import { registerMachineUiPreferences } from './ui-preferences-ipc'
 import {
   UPDATE_HANDOFF_DWELL_MS,
@@ -11390,7 +11394,8 @@ const backendShutdown = createBackendShutdownCoordinator(async (): Promise<void>
   const pooledStops = stopAllPoolBackends()
 
   // Bounded: a backend that ignores SIGTERM must not wedge app quit (main's 7 s teardown budget).
-  await waitForTeardown([localShutdown, primaryStop, pooledStops], 7_000)
+  // The ToolHost child is ours outright — it dies with the app, never survives as an orphan.
+  await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhostSupervisor.stop()], 7_000)
 
   reapInstallRootedStragglers(Number.isInteger(primary?.pid) ? [primary.pid] : [])
 
@@ -16175,6 +16180,67 @@ ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
 // Clipboard text read/write for the renderer (clipboard-ipc.ts).
 registerClipboardTextIpc(ipcMain, clipboard)
 
+// ─── ToolHost (fork: `python -m toolhost` device-side tool runner) ─────────
+// Electron owns this child's lifecycle outright (no launchd/service unit): the
+// child dials the gateway's local-run plugin over WS itself; the app only
+// spawns, restarts with backoff, and stops it on quit. Config lives in the
+// machine ui-preferences store; the LOCALRUN_* contract rides process.env,
+// which the supervisor merges into the child verbatim. LOCALRUN_DEVICE_ID is
+// deliberately unset — the toolhost persists its own id.
+const toolhostPreferencesFile = uiPreferencesPath(uiPreferencesRoot(HERMES_HOME))
+
+function toolhostConfig(): ToolhostConfig {
+  try {
+    return readToolhostConfig(toolhostPreferencesFile)
+  } catch (error) {
+    rememberLog(`[toolhost] preferences read failed: ${error instanceof Error ? error.message : String(error)}`)
+
+    return { enabled: false, token: '', wsUrl: '' }
+  }
+}
+
+/** Re-publish the store's values onto process.env for the next spawn. */
+function applyToolhostEnv(): ToolhostConfig {
+  const config = toolhostConfig()
+
+  process.env.LOCALRUN_WS_URL = config.wsUrl
+  process.env.LOCALRUN_TOKEN = config.token
+  process.env.LOCALRUN_DEVICE_NAME = os.hostname()
+
+  return config
+}
+
+/** Same source roots as the backend ladder's dev rungs, in precedence order. */
+function toolhostSourceRoots(): string[] {
+  return [
+    process.env.HERMES_DESKTOP_HERMES_ROOT && path.resolve(process.env.HERMES_DESKTOP_HERMES_ROOT),
+    !IS_PACKAGED && isHermesSourceRoot(SOURCE_REPO_ROOT) ? SOURCE_REPO_ROOT : null,
+    isHermesSourceRoot(ACTIVE_HERMES_ROOT) ? ACTIVE_HERMES_ROOT : null
+  ].filter((root): root is string => Boolean(root))
+}
+
+const toolhostSupervisor = createToolhostSupervisor({
+  env: process.env,
+  log: rememberLog,
+  resolveRuntime: () => resolveToolhostRuntime({ env: process.env, sourceRoots: toolhostSourceRoots }),
+  spawn
+})
+
+registerToolhostIpc({
+  afterConfigSaved: async () => {
+    applyToolhostEnv()
+
+    // A URL/token change must reach a live child: it read its env at spawn.
+    if (toolhostSupervisor.getStatus().pid !== null) {
+      await toolhostSupervisor.stop()
+      await toolhostSupervisor.start()
+    }
+  },
+  ipcMain,
+  preferencesFile: toolhostPreferencesFile,
+  supervisor: toolhostSupervisor
+})
+
 // Save dialogs: the path picker (profile export) and /save's main-process write (save-text-file.ts).
 registerSaveDialogIpc(ipcMain, {
   defaultDir: () => app.getPath('documents'),
@@ -17634,6 +17700,13 @@ app.whenReady().then(() => {
   registerPowerResumeListeners()
   keepAwake.restore()
   void minimizeToTray.start()
+  // ToolHost: honor the persisted toggle without blocking boot. The resolver
+  // and the store read are cheap; a machine without a python simply settles at
+  // 'unconfigured' and the settings panel offers the lever to retry.
+  if (toolhostConfig().enabled) {
+    applyToolhostEnv()
+    void toolhostSupervisor.setEnabled(true)
+  }
   mainProcessLagWatchdog.start()
   f12Blocked = readPersistedDisableF12()
   // Before the first profile read: a remembered local profile this HERMES_HOME

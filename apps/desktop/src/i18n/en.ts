@@ -1170,6 +1170,18 @@ export const en: Translations = {
         'Minimize windows or close the main window to hide them in the system tray (menu bar on macOS) and keep Hermes running. Use Quit Hermes from the tray menu or Cmd+Q to exit. Off by default; applies only to this device.',
       minimizeToTrayUnavailable:
         'The system tray is unavailable. Windows will minimize and close normally. Turn this off and on to retry.',
+      toolhostTitle: 'Run agent tools on this machine',
+      toolhostDesc:
+        'Runs a background Hermes tool host that connects to the gateway and executes agent tool calls (terminal, files, browser) on this computer. The gateway decides per session which device runs a tool; this machine is used when the gateway claims it.',
+      toolhostUnconfigured: 'No Hermes Python runtime was found on this machine, so the tool host cannot start yet.',
+      toolhostWsUrlLabel: 'Gateway WebSocket URL',
+      toolhostTokenLabel: 'Token',
+      toolhostTokenPlaceholder: 'Plugin token from the gateway',
+      toolhostStateRunning: pid => `Running (PID ${pid}) — listening for tool calls from the gateway`,
+      toolhostStateStarting: 'Starting…',
+      toolhostStateBackoff: (attempts, lastError) =>
+        `Restarting (attempt ${attempts})${lastError ? ` — ${lastError}` : ''}`,
+      toolhostStateStopped: 'Stopped',
       none: 'None',
       noneParen: '(none)',
       builtinOnly: 'Built-in only',
@@ -4180,6 +4192,14 @@ export const en: Translations = {
       togglePlanUsage: 'Plan usage',
       planUsageTitle: (used, resetsIn) =>
         `${used} of your plan's usage used${resetsIn ? ` · resets in ${resetsIn}` : ''} · open Billing`,
+      toolhost: {
+        backoff: 'Tool host restarting',
+        running: 'Tool host running on this machine',
+        starting: 'Tool host starting',
+        stopped: 'Tool host stopped',
+        toggle: 'Tool host',
+        unconfigured: 'Tool host has no Python runtime'
+      },
       agents: 'Agents',
       closeAgents: 'Close agents',
       openAgents: 'Open agents',

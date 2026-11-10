@@ -974,6 +974,16 @@ export interface Translations extends NoticeTranslations {
       minimizeToTrayTitle: string
       minimizeToTrayDesc: string
       minimizeToTrayUnavailable: string
+      toolhostTitle: string
+      toolhostDesc: string
+      toolhostUnconfigured: string
+      toolhostWsUrlLabel: string
+      toolhostTokenLabel: string
+      toolhostTokenPlaceholder: string
+      toolhostStateRunning: (pid: number) => string
+      toolhostStateStarting: string
+      toolhostStateBackoff: (attempts: number, lastError: string) => string
+      toolhostStateStopped: string
       none: string
       noneParen: string
       builtinOnly: string
@@ -3644,6 +3654,14 @@ export interface Translations extends NoticeTranslations {
       tokensPerSecondTitle: string
       togglePlanUsage: string
       planUsageTitle: (used: string, resetsIn: string) => string
+      toolhost: {
+        backoff: string
+        running: string
+        starting: string
+        stopped: string
+        toggle: string
+        unconfigured: string
+      }
       agents: string
       closeAgents: string
       openAgents: string

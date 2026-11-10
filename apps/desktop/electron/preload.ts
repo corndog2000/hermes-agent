@@ -430,6 +430,20 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       return () => ipcRenderer.removeListener('hermes:minimize-to-tray:changed', listener)
     }
   },
+  // The ToolHost supervisor (electron/toolhost-supervisor.ts): the machine's
+  // `python -m toolhost` child that dials the gateway's local-run plugin.
+  toolhost: {
+    getConfig: () => ipcRenderer.invoke('hermes:toolhost:get-config'),
+    getStatus: () => ipcRenderer.invoke('hermes:toolhost:get-status'),
+    setConfig: patch => ipcRenderer.invoke('hermes:toolhost:set-config', patch),
+    setEnabled: enabled => ipcRenderer.invoke('hermes:toolhost:set-enabled', { enabled }),
+    onStatus: callback => {
+      const listener = (_event, status) => callback(status)
+      ipcRenderer.on('hermes:toolhost:status', listener)
+
+      return () => ipcRenderer.removeListener('hermes:toolhost:status', listener)
+    }
+  },
   setDisableF12: blocked => ipcRenderer.send('hermes:devtools:disable-f12', blocked),
   setF12ShortcutActive: active => ipcRenderer.send('hermes:f12ShortcutActive', Boolean(active)),
   onF12Shortcut: callback => {

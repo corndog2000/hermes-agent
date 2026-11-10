@@ -15,6 +15,7 @@ import { useCompactConversation } from '@/app/shell/hooks/use-compact-conversati
 import { useContextBreakdown } from '@/app/shell/hooks/use-context-breakdown'
 import { useFocusedSessionRow } from '@/app/shell/hooks/use-focused-session-row'
 import { useSystemResourcesStatusbarItem } from '@/app/shell/system-resources-statusbar'
+import { useToolhostStatusbarItem } from '@/app/shell/toolhost-statusbar'
 import { $paneVisible } from '@/components/pane-shell/tree/store'
 import { Badge } from '@/components/ui/badge'
 import { Codicon } from '@/components/ui/codicon'
@@ -389,6 +390,7 @@ export function useStatusbarItems({
   )
 
   const systemResourcesItem = useSystemResourcesStatusbarItem()
+  const toolhostItem = useToolhostStatusbarItem()
 
   const gatewayMenuContent = useMemo(
     () => (close: () => void) => (
@@ -780,6 +782,7 @@ export function useStatusbarItems({
         variant: 'link'
       },
       systemResourcesItem,
+      toolhostItem,
       {
         ...approvalModeItem,
         hidden: gatewayState !== 'open',
@@ -819,6 +822,7 @@ export function useStatusbarItems({
       planGauge,
       planUsed,
       systemResourcesItem,
+      toolhostItem,
       t.modelPicker,
       terminalShowing,
       tokensPerSecond,
