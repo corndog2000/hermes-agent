@@ -1236,6 +1236,19 @@ export const zhOverrides = {
       toolhostStateStarting: '正在启动…',
       toolhostStateBackoff: (attempts, lastError) => `正在重启（第 ${attempts} 次）${lastError ? ` — ${lastError}` : ''}`,
       toolhostStateStopped: '已停止',
+      toolhostBrowserTitle: '浏览器自动化依赖',
+      toolhostBrowserDesc:
+        'browser_exec 会在这台电脑上驱动真正的 Chromium。浏览器引擎随工具主机一同提供；浏览器本体只需下载一次（约 170 MB）。',
+      toolhostBrowserChecking: '正在检查浏览器依赖…',
+      toolhostBrowserUnknown: '无法在这台电脑上检查浏览器依赖。',
+      toolhostBrowserRetry: '重新检查',
+      toolhostBrowserReady: '这台电脑已具备浏览器自动化能力。',
+      toolhostBrowserMissing: packages => `缺少：${packages}。`,
+      toolhostBrowserDisk: (needed, free) => `安装大约需要 ${needed}；Hermes 工具存储区剩余 ${free}。`,
+      toolhostBrowserWithNode: '同时安装 Node.js（可选；browser_exec 不要求）',
+      toolhostBrowserProgress: (package_, stage, percent) => `${package_}：${stage}${percent > 0 ? ` ${percent}%` : ''}`,
+      toolhostBrowserInstall: '安装浏览器',
+      toolhostBrowserInstalling: '正在安装…',
       none: '无',
       noneParen: '(无)',
       builtinOnly: '仅内置',
@@ -1273,6 +1286,15 @@ export const zhOverrides = {
       voiceShortcutHintDesc:
         '请在“设置 → 键盘快捷键”中设置语音录制快捷键（“开始 / 停止语音对话”）。voice.record_key 配置项仅适用于 CLI 和 TUI。',
       showOptions: '显示选项'
+    },
+    toolhostPrompt: {
+      fallbackTitle: '代理正在询问',
+      approve: '批准',
+      identifier: '账号',
+      password: '密码',
+      saveAndFill: '保存并填充',
+      unlock: '解锁',
+      submitCode: '使用验证码'
     },
     hudModifier: {
       title: '轻按唤出 HUD',

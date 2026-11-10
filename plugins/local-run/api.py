@@ -119,6 +119,60 @@ async def get_claim(request: Request) -> dict[str, Any]:
             "routing_to": device.device_id if device is not None else None}
 
 
+def _register_prompt_event(host, device_id: str, frame: dict[str, Any]) -> None:
+    """Track a device prompt_request so the Desktop pane can list and answer it.
+    Malformed frames are ignored (the record_event ring keeps the raw entry either way)."""
+    prompt_id = frame.get("id")
+    data = frame.get("data")
+    if not isinstance(prompt_id, str) or not prompt_id or not isinstance(data, dict):
+        return
+    kind = str(data.get("prompt_kind") or "")
+    if kind not in ("secret", "text", "save_login", "consent"):
+        logger.debug("local-run: unknown prompt kind %r from %s", kind, device_id)
+        return
+    from concurrent.futures import Future as ThreadFuture
+    host.register_prompt(prompt_id, device_id, kind, data, ThreadFuture())
+
+
+@router.get("/prompts")
+async def list_prompts(request: Request) -> dict[str, Any]:
+    """Device prompts waiting for a human (vault master password / 2FA code /
+    save-login / payment-card consent). The Desktop pane polls this and renders one
+    form per kind; only the REQUEST is visible here — answers travel one way."""
+    return {"prompts": _host().prompts()}
+
+
+@router.post("/prompts/answer")
+async def answer_prompt(request: Request) -> dict[str, Any]:
+    """``{prompt_id, value}`` — the pane's answer; see toolhost/prompts.py for the
+    per-kind value shape. 404 when the wait is already gone (expired/declined/device left)."""
+    body = await request.json()
+    prompt_id = str(body.get("prompt_id") or "").strip()
+    if not prompt_id:
+        raise HTTPException(status_code=400, detail="prompt_id required")
+    host = _host()
+    prompt = host.take_prompt(prompt_id)
+    if prompt is None:
+        raise HTTPException(status_code=404, detail=f"no pending prompt: {prompt_id}")
+    proto = _load_pinned("protocol")
+    frame = json.dumps(proto.build_prompt_answer(prompt_id, body.get("value")), default=str)
+    device = host.get_device(prompt.device_id)
+    if device is None or device.ws is None or device.loop is None or device.loop.is_closed():
+        if not prompt.future.done():
+            prompt.future.set_result(None)
+        raise HTTPException(status_code=410, detail="device is offline")
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(device.ws.send_text(frame), device.loop)), timeout=10)
+    except Exception as exc:
+        if not prompt.future.done():
+            prompt.future.set_result(None)
+        raise HTTPException(status_code=502, detail=f"device send failed: {exc}") from exc
+    if not prompt.future.done():
+        prompt.future.set_result(body.get("value"))
+    return {"ok": True, "prompt_id": prompt_id}
+
+
 @router.websocket("/ws")
 async def toolhost_ws(ws: WebSocket) -> None:
     host = _host()
@@ -185,6 +239,8 @@ async def _serve(ws: WebSocket, host, device_id: str, loop: asyncio.AbstractEven
                 host.resolve_pending(frame)
             elif kind == "event":
                 host.record_event(device_id, frame)
+                if frame.get("kind") == "prompt_request":
+                    _register_prompt_event(host, device_id, frame)
             elif kind in ("chunk", "pong"):
                 pass  # chunk payloads land in v2.1 (process output relay UI); ack-and-ignore now
             elif kind == "hello":

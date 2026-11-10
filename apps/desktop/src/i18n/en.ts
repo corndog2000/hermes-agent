@@ -1182,6 +1182,21 @@ export const en: Translations = {
       toolhostStateBackoff: (attempts, lastError) =>
         `Restarting (attempt ${attempts})${lastError ? ` — ${lastError}` : ''}`,
       toolhostStateStopped: 'Stopped',
+      toolhostBrowserTitle: 'Browser automation dependencies',
+      toolhostBrowserDesc:
+        'browser_exec drives a real Chromium on this machine. The browser engine ships with the tool host; the browser itself downloads once (~170 MB).',
+      toolhostBrowserChecking: 'Checking browser dependencies…',
+      toolhostBrowserUnknown: 'Could not check browser dependencies on this machine.',
+      toolhostBrowserRetry: 'Retry check',
+      toolhostBrowserReady: 'Browser automation is ready on this machine.',
+      toolhostBrowserMissing: packages => `Missing: ${packages}.`,
+      toolhostBrowserDisk: (needed, free) =>
+        `Install needs about ${needed}; ${free} free in the Hermes tool store.`,
+      toolhostBrowserWithNode: 'Also install Node.js (optional; not required by browser_exec)',
+      toolhostBrowserProgress: (package_, stage, percent) =>
+        `${package_}: ${stage}${percent > 0 ? ` ${percent}%` : ''}`,
+      toolhostBrowserInstall: 'Install browser',
+      toolhostBrowserInstalling: 'Installing…',
       none: 'None',
       noneParen: '(none)',
       builtinOnly: 'Built-in only',
@@ -1219,6 +1234,15 @@ export const en: Translations = {
       voiceShortcutHintDesc:
         'Set the voice recording shortcut in Settings → Keyboard Shortcuts ("Start / stop voice conversation"). The voice.record_key config value only applies to the CLI and TUI.',
       showOptions: 'Show options'
+    },
+    toolhostPrompt: {
+      fallbackTitle: 'The agent is asking',
+      approve: 'Approve',
+      identifier: 'Identifier',
+      password: 'Password',
+      saveAndFill: 'Save & fill',
+      unlock: 'Unlock',
+      submitCode: 'Use code'
     },
     hudModifier: {
       title: 'Tap to summon HUD',

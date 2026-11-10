@@ -184,3 +184,86 @@ def test_fallback_without_any_device(gateway_server):
     body, note = out.split("\n[routed")
     assert "ran on gateway server" in note
     assert "server-side" in json.loads(body)["output"]
+
+
+def _http(port: int, path: str, payload: dict | None = None):
+    """One JSON request against the live uvicorn (GET when payload is None)."""
+    import urllib.request
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                 headers={"content-type": "application/json"},
+                                 method="POST" if data else "GET")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read())
+
+
+def test_vault_prompt_round_trip_over_real_sockets(gateway_server, monkeypatch):
+    """Device handler asks through the PromptBridge → event frame → GET /prompts shows it
+    → pane POSTs /prompts/answer → prompt_answer frame resolves the device's wait. The
+    whole P4 vault/dialog UX with real sockets on both ends and no Electron."""
+    host, port, api = gateway_server
+    monkeypatch.setenv("LOCALRUN_WS_URL", f"ws://127.0.0.1:{port}/ws")
+    monkeypatch.setenv("LOCALRUN_TOKEN", TOKEN)
+    monkeypatch.setenv("LOCALRUN_DEVICE_ID", "prompt-device")
+    sys.path.insert(0, str(PLUGIN_DIR))
+    try:
+        from toolhost import client as toolhost_client
+        from toolhost import config as toolhost_config
+        from toolhost import prompts as toolhost_prompts
+    finally:
+        sys.path.remove(str(PLUGIN_DIR))
+
+    # A device-side tool that asks the human, exactly like browser_vault's unlock path.
+    monkeypatch.setattr(toolhost_prompts, "PROMPT_TOOLS",
+                        frozenset(toolhost_prompts.PROMPT_TOOLS | {"lrtest_prompt"}))
+    import model_tools
+    from tools.registry import registry
+
+    def _ask(args, **kw):
+        from agent.vault_backends import unlock as vault_unlock
+        code_cb = vault_unlock.get_code_prompt_callback()
+        return json.dumps({"asked": code_cb is not None,
+                           "code": code_cb("example.test", "sms") if code_cb else None})
+
+    registry.register(name="lrtest_prompt", toolset="lrtest",
+                      schema={"name": "lrtest_prompt", "description": "asks"}, handler=_ask)
+    client = toolhost_client.ToolhostClient(toolhost_config.from_env())
+    client_thread = threading.Thread(target=client.run_forever, daemon=True)
+    client_thread.start()
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and host.online_device("prompt-device") is None:
+            time.sleep(0.1)
+        device = host.online_device("prompt-device")
+        assert device is not None, "toolhost never registered"
+
+        api._load_pinned("protocol")  # register()'s order: bus's fallback resolves it from sys.modules
+        bus = api._load_pinned("bus")
+        outcome: dict = {}
+        caller = threading.Thread(
+            target=lambda: outcome.update(
+                bus.dispatch_tool(host, device, "lrtest_prompt", {}, task_id="pt", session_id="prompt-session")),
+            daemon=True)
+        caller.start()
+
+        prompt = None
+        deadline = time.time() + 15
+        while prompt is None:
+            if time.time() > deadline:
+                raise AssertionError(f"prompt never surfaced: {outcome}")
+            time.sleep(0.1)
+            rows = _http(port, "/prompts")["prompts"]
+            prompt = next((r for r in rows if r["kind"] == "text"), None)
+        assert prompt["prompt_kind"] == "text" and prompt["title"] == "Code for example.test"
+
+        answered = _http(port, "/prompts/answer", {"prompt_id": prompt["prompt_id"], "value": "424242"})
+        assert answered["ok"] is True
+        caller.join(timeout=15)
+        assert outcome.get("ok") is True, outcome
+        assert json.loads(outcome["payload"]) == {"asked": True, "code": "424242"}
+        # The pane polling again sees a clean board; answering twice is a 404-class no-op.
+        assert _http(port, "/prompts")["prompts"] == []
+    finally:
+        registry.deregister("lrtest_prompt")
+        client.stop()
+        client_thread.join(timeout=10)

@@ -2,6 +2,7 @@ import type { GatewayWsUrlResult } from '@hermes/shared'
 import type { HermesSkin } from '@hermes/shared/skin'
 import type { TranslucencyState } from '@hermes/shared/translucency'
 
+import type { BrowserDepsProgress, BrowserDepsReport } from '../electron/browser-deps'
 import type { ChallengeOutcome } from '../electron/challenge-window'
 import type { ScreenshotApi } from '../electron/command-screenshot-types'
 import type { HudModifierApi } from '../electron/hud-modifier-types'
@@ -439,13 +440,19 @@ declare global {
         onChanged: (callback: (status: { enabled: boolean; available: boolean }) => void) => () => void
       }
       /** The machine's ToolHost supervisor (electron/toolhost-supervisor.ts):
-       *  status, the enable toggle, and the gateway WS URL / token fields. */
+       *  status, the enable toggle, and the gateway WS URL / token fields.
+       *  Plus P4: the browser-dependency probe (electron/browser-deps.ts) and
+       *  the vault-prompt watcher (electron/toolhost-prompts.ts). */
       toolhost?: {
         getConfig: () => Promise<ToolhostConfig>
         getStatus: () => Promise<ToolhostStatus>
         setConfig: (patch: { token?: string; wsUrl?: string }) => Promise<ToolhostConfig>
         setEnabled: (enabled: boolean) => Promise<ToolhostStatus>
         onStatus: (callback: (status: ToolhostStatus) => void) => () => void
+        browserCheck: () => Promise<BrowserDepsReport>
+        browserInstall: (withNode: boolean) => Promise<BrowserDepsReport>
+        onBrowserProgress: (callback: (progress: BrowserDepsProgress) => void) => () => void
+        getDeviceId: () => Promise<string | null>
       }
       setDisableF12?: (blocked: boolean) => void
       setF12ShortcutActive?: (active: boolean) => void

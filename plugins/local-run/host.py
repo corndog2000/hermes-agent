@@ -28,6 +28,10 @@ logger = logging.getLogger("local-run.host")
 
 AUDIT_LIMIT = 200
 CLAIM_PERSIST_LIMIT = 500
+# A device-side prompt (vault password / 2FA code / card confirm) the pane hasn't
+# answered in this long is stale: the device's own wait expires first (its data
+# carries the timeout); this is only the gateway-side hygiene bound.
+PROMPT_TTL_SECS = 300.0
 
 
 @dataclass
@@ -58,13 +62,25 @@ class _Pending:
     future: ThreadFuture[dict[str, Any]]
 
 
+@dataclass
+class _Prompt:
+    """One device→gateway prompt awaiting the pane's answer (vault fill UX over the WS)."""
+    prompt_id: str
+    device_id: str
+    kind: str            # "secret" | "text" | "save_login" | "consent"
+    data: dict[str, Any]
+    created: float
+    future: ThreadFuture[Any]
+
+
 class LocalRunHost:
-    """Connected devices, per-session claims, in-flight calls, and the audit ring."""
+    """Connected devices, per-session claims, in-flight calls, pending prompts, and the audit ring."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._devices: dict[str, Device] = {}
         self._pending: dict[str, _Pending] = {}
+        self._prompts: dict[str, _Prompt] = {}
         self._claims: dict[str, str] = {}          # session_key -> device_id
         self._last_used: Optional[str] = None      # most recent device a call actually ran on
         self._audit: deque[dict[str, Any]] = deque(maxlen=AUDIT_LIMIT)
@@ -153,6 +169,10 @@ class LocalRunHost:
                 if not pending.future.done():
                     pending.future.set_result({"ok": False, "error": "local-run: device disconnected mid-call"})
                 self._pending.pop(call_id, None)
+            for prompt_id, prompt in [(pid, p) for pid, p in self._prompts.items() if p.device_id == device_id]:
+                if not prompt.future.done():
+                    prompt.future.set_result(None)
+                self._prompts.pop(prompt_id, None)
             self._audit_event("device_offline", device_id)
 
     def get_device(self, device_id: str) -> Optional[Device]:
@@ -246,9 +266,42 @@ class LocalRunHost:
                 if not pending.future.done():
                     pending.future.set_result({"ok": False, "error": f"local-run: {reason}"})
                 self._pending.pop(call_id, None)
+            for prompt_id, prompt in [(pid, p) for pid, p in self._prompts.items() if p.device_id == device_id]:
+                if not prompt.future.done():
+                    prompt.future.set_result(None)
+                self._prompts.pop(prompt_id, None)
 
     def new_call_id(self) -> str:
         return uuid.uuid4().hex
+
+    # ── device prompts (vault fill UX: secret / text / consent, answered by the pane) ──
+    def register_prompt(self, prompt_id: str, device_id: str, kind: str,
+                        data: dict[str, Any], future: ThreadFuture[Any]) -> bool:
+        """Track one pending device prompt; False when the device already left."""
+        with self._lock:
+            device = self._devices.get(device_id)
+            if device is None or device.ws is None:
+                return False
+            self._prompts[prompt_id] = _Prompt(prompt_id, device_id, kind, dict(data),
+                                               time.time(), future)
+            return True
+
+    def take_prompt(self, prompt_id: str) -> Optional[_Prompt]:
+        """Claim a pending prompt for answering (exactly one answer wins); None if gone."""
+        with self._lock:
+            return self._prompts.pop(prompt_id, None)
+
+    def prompts(self) -> list[dict[str, Any]]:
+        """Pending prompts for the pane; secret answers never appear here (only the request)."""
+        now = time.time()
+        with self._lock:
+            stale = [pid for pid, p in self._prompts.items() if now - p.created > PROMPT_TTL_SECS]
+            for pid in stale:
+                prompt = self._prompts.pop(pid)
+                if not prompt.future.done():
+                    prompt.future.set_result(None)  # expired: the device fails closed
+            return [{"prompt_id": p.prompt_id, "device_id": p.device_id, "kind": p.kind,
+                     "age_secs": round(now - p.created, 1), **p.data} for p in self._prompts.values()]
 
     # ── audit / events ───────────────────────────────────────────────────────
     def _audit_event(self, kind: str, device_id: str, **extra: Any) -> None:

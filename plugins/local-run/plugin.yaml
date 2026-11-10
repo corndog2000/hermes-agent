@@ -13,6 +13,9 @@ provides_tools:
   - search_files
   - execute_code
   - browser_exec
+  - browser_dialog
+  - browser_vault
+  - browser_cdp
   - computer_use
 config_keys:
   - plugins.entries.local-run.settings.token

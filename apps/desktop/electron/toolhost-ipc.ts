@@ -1,11 +1,15 @@
-// ToolHost IPC (toolhost-supervisor.ts / toolhost-config.ts) for the renderer:
-// status reads, the enable toggle, and the gateway WS URL + token fields.
+// ToolHost IPC (toolhost-supervisor.ts / toolhost-config.ts / browser-deps.ts) for
+// the renderer: status reads, the enable toggle, the gateway WS URL + token
+// fields, the browser-dependency probe, and this machine's toolhost device id.
 // Persisting goes through the machine ui-preferences store; every supervisor
 // state change is pushed to all windows as `hermes:toolhost:status`
 // (ui-preferences' broadcast pattern).
 
+import { readFile } from 'node:fs/promises'
+
 import { BrowserWindow } from 'electron'
 
+import type { BrowserDepsManager, BrowserDepsReport } from './browser-deps'
 import type { ToolhostConfig, ToolhostConfigPatch } from './toolhost-config'
 import { readToolhostConfig, writeToolhostConfig } from './toolhost-config'
 import type { ToolhostSupervisor } from './toolhost-supervisor'
@@ -17,8 +21,12 @@ interface IpcMainHandleLike {
 export interface ToolhostIpcDeps {
   ipcMain: IpcMainHandleLike
   supervisor: ToolhostSupervisor
+  /** The P4 browser-dependency probe (electron/browser-deps.ts). */
+  browserDeps: BrowserDepsManager
   /** The machine store file (`uiPreferencesPath(uiPreferencesRoot(home))`). */
   preferencesFile: string
+  /** `<HERMES_HOME>/local-run` — where the toolhost persists `device_id`. */
+  deviceDir: string
   /** Main refreshes the LOCALRUN_* env and restarts the child if it runs. */
   afterConfigSaved?: (config: ToolhostConfig) => Promise<void> | void
 }
@@ -38,13 +46,21 @@ const patchFrom = (payload: unknown): ToolhostConfigPatch => {
   return patch
 }
 
-export function registerToolhostIpc({ afterConfigSaved, ipcMain, preferencesFile, supervisor }: ToolhostIpcDeps): void {
+export function registerToolhostIpc({ afterConfigSaved, browserDeps, deviceDir, ipcMain, preferencesFile, supervisor }: ToolhostIpcDeps): void {
   supervisor.onStatusChanged(status => {
     for (const window of BrowserWindow.getAllWindows()) {
       // A quit-time state change can race window teardown; a dead window
       // hearing nothing is fine, a throw would wedge the teardown.
       if (!window.isDestroyed()) {
         window.webContents.send('hermes:toolhost:status', status)
+      }
+    }
+  })
+
+  browserDeps.onProgressChanged(progress => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) {
+        window.webContents.send('hermes:toolhost:browser-progress', progress)
       }
     }
   })
@@ -66,5 +82,26 @@ export function registerToolhostIpc({ afterConfigSaved, ipcMain, preferencesFile
     await afterConfigSaved?.(config)
 
     return config
+  })
+
+  // ── P4: browser onboarding + vault prompts ──────────────────────────────
+  ipcMain.handle('hermes:toolhost:browser-check', async () => browserDeps.check())
+  ipcMain.handle('hermes:toolhost:browser-install', async (_event, payload): Promise<BrowserDepsReport> => {
+    const withNode = Boolean((payload as { withNode?: unknown } | undefined)?.withNode)
+
+    return await browserDeps.install(withNode)
+  })
+
+  // The prompt queue itself rides the app's plugin REST door (auth/profile scope
+  // like every other plugin call); the renderer only needs this window's device
+  // identity to filter it — the toolhost persists it where the child can see it.
+  ipcMain.handle('hermes:toolhost:get-device-id', async (): Promise<string | null> => {
+    try {
+      const value = (await readFile(`${deviceDir.replace(/[\\/]+$/, '')}/device_id`, 'utf8')).trim()
+
+      return value || null
+    } catch {
+      return null // no device id yet: the toolhost has never started on this machine
+    }
   })
 }

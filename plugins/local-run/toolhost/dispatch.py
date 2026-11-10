@@ -128,11 +128,14 @@ class ToolDispatcher:
     def shutdown(self, wait: bool = False) -> None:
         self._executor.shutdown(wait=wait, cancel_futures=True)
 
-    def run(self, call: dict[str, Any], send_chunk: Optional[Callable[[str, str], None]] = None) -> dict:
+    def run(self, call: dict[str, Any], send_chunk: Optional[Callable[[str, str], None]] = None,
+            gate: Optional[Callable[[str, Callable[[], Any]], Any]] = None) -> dict:
         """Execute one ``call`` frame; always returns a ``result`` frame dict.
 
         ``send_chunk(call_id, data)`` is forwarded to handlers that declare a
         ``send_chunk`` kwarg; handlers without it simply never emit ``chunk``.
+        ``gate(tool_name, invoke)`` wraps the handler invocation (the prompt
+        bridge installs its per-thread callbacks around browser tools).
         """
         from tools.registry import _kwargs_accepted_by, registry
 
@@ -160,7 +163,10 @@ class ToolDispatcher:
         timeout = _timeout_secs(call.get("timeout_secs"))
         cancelled = False
         try:
-            future = self._executor.submit(_invoke, entry, args, kwargs)
+            if gate is not None:
+                future = self._executor.submit(gate, name, lambda: _invoke(entry, args, kwargs))
+            else:
+                future = self._executor.submit(_invoke, entry, args, kwargs)
             try:
                 payload = future.result(timeout=timeout)
             except concurrent.futures.TimeoutError:

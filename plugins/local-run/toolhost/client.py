@@ -26,6 +26,7 @@ from ._codec import (
 from .config import HostConfig
 from .dispatch import ToolDispatcher
 from .process_relay import ProcessNotificationRelay, live_process_ids
+from .prompts import PromptBridge
 
 logger = logging.getLogger("toolhost")
 
@@ -98,6 +99,7 @@ class ToolhostClient:
         self._ws = None
         self._wake: Optional[asyncio.Event] = None
         self._relay = ProcessNotificationRelay(self._send_from_thread)
+        self.prompts = PromptBridge(self._send_from_thread)
         self._call_tasks: set[asyncio.Task] = set()
 
     # ---- lifecycle ----------------------------------------------------
@@ -184,6 +186,9 @@ class ToolhostClient:
             finally:
                 self._ws = None
                 self._relay.stop()
+                # Nobody on the far side can answer now: fail every open prompt closed
+                # instead of leaving its worker parked until the wait timeout.
+                self.prompts.fail_all()
 
     async def _handshake(self, ws) -> None:
         hello = build_hello(
@@ -225,6 +230,8 @@ class ToolhostClient:
             return
         if kind == "ping":
             await ws.send(encode_frame({"t": "pong"}))
+        elif kind == "prompt_answer":
+            self.prompts.answer(frame.get("id") or "", frame.get("value"))
         elif kind == "call":
             task = asyncio.create_task(self._run_call(ws, frame))
             self._call_tasks.add(task)
@@ -250,7 +257,7 @@ class ToolhostClient:
         # The handler body runs in the dispatcher's pool; this coroutine only
         # awaits its outcome so the recv loop stays free for pings/cancels.
         result_frame = await loop.run_in_executor(
-            None, lambda: self.dispatcher.run(frame, send_chunk))
+            None, lambda: self.dispatcher.run(frame, send_chunk, gate=self.prompts.gated))
         await self._maybe_send(connection, result_frame)
         logger.info("call %s %s → %s", frame.get("id"), frame.get("tool"),
                     "ok" if result_frame.get("ok") else "error")

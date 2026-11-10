@@ -984,6 +984,18 @@ export interface Translations extends NoticeTranslations {
       toolhostStateStarting: string
       toolhostStateBackoff: (attempts: number, lastError: string) => string
       toolhostStateStopped: string
+      toolhostBrowserTitle: string
+      toolhostBrowserDesc: string
+      toolhostBrowserChecking: string
+      toolhostBrowserUnknown: string
+      toolhostBrowserRetry: string
+      toolhostBrowserReady: string
+      toolhostBrowserMissing: (packages: string) => string
+      toolhostBrowserDisk: (needed: string, free: string) => string
+      toolhostBrowserWithNode: string
+      toolhostBrowserProgress: (package_: string, stage: string, percent: number) => string
+      toolhostBrowserInstall: string
+      toolhostBrowserInstalling: string
       none: string
       noneParen: string
       builtinOnly: string
@@ -1016,6 +1028,15 @@ export interface Translations extends NoticeTranslations {
       voiceShortcutHintTitle: string
       voiceShortcutHintDesc: string
       showOptions: string
+    }
+    toolhostPrompt: {
+      fallbackTitle: string
+      approve: string
+      identifier: string
+      password: string
+      saveAndFill: string
+      unlock: string
+      submitCode: string
     }
     hudModifier: {
       title: string

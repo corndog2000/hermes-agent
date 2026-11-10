@@ -110,6 +110,7 @@ import {
 import { decideBootstrapRepair } from './bootstrap-repair-guard'
 import { runBootstrap } from './bootstrap-runner'
 import { bootstrapSnapshot } from './bootstrap-state'
+import { createBrowserDepsManager } from './browser-deps'
 import {
   BROWSER_WINDOW_HEIGHT,
   BROWSER_WINDOW_MIN_HEIGHT,
@@ -11396,6 +11397,7 @@ const backendShutdown = createBackendShutdownCoordinator(async (): Promise<void>
   // Bounded: a backend that ignores SIGTERM must not wedge app quit (main's 7 s teardown budget).
   // The ToolHost child is ours outright — it dies with the app, never survives as an orphan.
   await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhostSupervisor.stop()], 7_000)
+  toolhostBrowserDeps.stop()
 
   reapInstallRootedStragglers(Number.isInteger(primary?.pid) ? [primary.pid] : [])
 
@@ -16219,10 +16221,23 @@ function toolhostSourceRoots(): string[] {
   ].filter((root): root is string => Boolean(root))
 }
 
+const toolhostResolveRuntime = () => resolveToolhostRuntime({ env: process.env, sourceRoots: toolhostSourceRoots })
+
 const toolhostSupervisor = createToolhostSupervisor({
   env: process.env,
   log: rememberLog,
-  resolveRuntime: () => resolveToolhostRuntime({ env: process.env, sourceRoots: toolhostSourceRoots }),
+  resolveRuntime: toolhostResolveRuntime,
+  spawn
+})
+
+// P4: the browser-dependency probe (checks/installs Chromium via pm in the
+// toolhost's own runtime). The vault-prompt queue rides the renderer's plugin
+// REST door (src/store/toolhost.ts); main only answers which device id this
+// machine's toolhost persists.
+const toolhostBrowserDeps = createBrowserDepsManager({
+  env: process.env,
+  log: rememberLog,
+  resolveRuntime: toolhostResolveRuntime,
   spawn
 })
 
@@ -16236,6 +16251,8 @@ registerToolhostIpc({
       await toolhostSupervisor.start()
     }
   },
+  browserDeps: toolhostBrowserDeps,
+  deviceDir: path.join(HERMES_HOME, 'local-run'),
   ipcMain,
   preferencesFile: toolhostPreferencesFile,
   supervisor: toolhostSupervisor

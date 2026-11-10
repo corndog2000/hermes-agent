@@ -4,7 +4,9 @@ Overrides the machine-bound built-in tools and executes them on a **paired lapto
 the gateway, over one dial-out WebSocket per machine. No gateway fork: `ctx.register_tool(...,
 override=True)` replaces `terminal`, `process_manage`, `read_file`, `write_file`, `patch`,
 `search_files`, `execute_code`, `browser_exec`, `computer_use` when the session's claimed
-device is online. `vision_analyze` and everything not machine-bound stay on the gateway.
+device is online (`browser_dialog`, `browser_vault` and `browser_cdp` ride the same routing —
+they answer dialogs / fill the page of the session's live browser on the device), plus
+`computer_use`. `vision_analyze` and everything not machine-bound stay on the gateway.
 
 ## Topology
 
@@ -63,8 +65,15 @@ python -m toolhost    # from plugins/local-run/
   overrides install synchronously; otherwise a bootstrap thread installs them ~2 s later.
   The first agent turn imports `model_tools` anyway, so live traffic always routes.
 - **Frames**: JSON text messages (`protocol.py`, shared verbatim by device and gateway):
-  `hello/hello_ok/call/chunk/result/cancel/event/ping/pong`. Gateway pings every 20 s; 65 s of
-  silence drops the socket; reconnect resumes with live process ids.
+  `hello/hello_ok/call/chunk/result/cancel/event/prompt_answer/ping/pong`. Gateway pings every
+  20 s; 65 s of silence drops the socket; reconnect resumes with live process ids.
+- **Vault prompts** (P4): a parked `browser_vault`/payment-consent/2FA wait on the device sends
+  an `event` frame (`kind: prompt_request`, kinds `secret|text|save_login|consent`); the gateway
+  holds it (`GET /prompts`) until the Desktop pane answers (`POST /prompts/answer` →
+  `prompt_answer` frame). Waits are bounded and fail closed; disconnects settle them.
+- **Browser deps** (P4): `python -m toolhost deps check|install [--with-node]` answers the app's
+  onboarding UI (browser-harness importable, PM Chromium/Node presence, free disk) and installs
+  via `pm.ensure(..., explicit=True)`, streaming JSONL progress.
 
 ## Files
 
@@ -73,6 +82,6 @@ python -m toolhost    # from plugins/local-run/
 | `plugin.yaml`, `__init__.py` | gateway | manifest, override registration, routing handlers, CLI |
 | `host.py` | gateway | device registry, claims, pending calls, audit |
 | `bus.py` | gateway | sync-thread → asyncio RPC bridge |
-| `api.py` | gateway | WS endpoint + roster/claims REST |
+| `api.py` | gateway | WS endpoint + roster/claims/prompts REST |
 | `protocol.py` | both | frame codec (pinned `sys.modules` key `_hermes_localrun_protocol`) |
-| `toolhost/` | device | `python -m toolhost` — WS client, dispatcher, process relay |
+| `toolhost/` | device | `python -m toolhost` — WS client, dispatcher, process relay, prompt bridge (`prompts.py`), deps CLI (`browser_deps.py`) |

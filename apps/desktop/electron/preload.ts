@@ -439,10 +439,24 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     setEnabled: enabled => ipcRenderer.invoke('hermes:toolhost:set-enabled', { enabled }),
     onStatus: callback => {
       const listener = (_event, status) => callback(status)
+
       ipcRenderer.on('hermes:toolhost:status', listener)
 
       return () => ipcRenderer.removeListener('hermes:toolhost:status', listener)
-    }
+    },
+    // P4 browser onboarding: `python -m toolhost deps ...` through main.
+    browserCheck: () => ipcRenderer.invoke('hermes:toolhost:browser-check'),
+    browserInstall: withNode => ipcRenderer.invoke('hermes:toolhost:browser-install', { withNode: Boolean(withNode) }),
+    onBrowserProgress: callback => {
+      const listener = (_event, progress) => callback(progress)
+
+      ipcRenderer.on('hermes:toolhost:browser-progress', listener)
+
+      return () => ipcRenderer.removeListener('hermes:toolhost:browser-progress', listener)
+    },
+    // P4 vault prompts: this machine's toolhost device id (the queue itself rides
+    // the app's plugin REST door; the id scopes it to prompts THIS window raised).
+    getDeviceId: () => ipcRenderer.invoke('hermes:toolhost:get-device-id')
   },
   setDisableF12: blocked => ipcRenderer.send('hermes:devtools:disable-f12', blocked),
   setF12ShortcutActive: active => ipcRenderer.send('hermes:f12ShortcutActive', Boolean(active)),

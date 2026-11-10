@@ -10,8 +10,9 @@ one definition. Frame kinds:
   chunk      device → gateway: incremental output for a streaming call
   result     device → gateway: terminal outcome of a call (ok/error)
   cancel     gateway → device: best-effort abort of an in-flight call
-  event      device → gateway: out-of-band notification (process completion, dialog request)
-  ping/pong  gateway keepalive; two missed pings drops the connection
+  event          device → gateway: out-of-band notification (process completion, prompt request)
+  prompt_answer  gateway → device: the user's answer to a pending prompt_request event
+  ping/pong      gateway keepalive; two missed pings drops the connection
 """
 from __future__ import annotations
 
@@ -20,12 +21,13 @@ from typing import Any, Optional
 
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 
-FRAME_TYPES = frozenset({"hello", "hello_ok", "call", "chunk", "result", "cancel", "event", "ping", "pong"})
+FRAME_TYPES = frozenset({"hello", "hello_ok", "call", "chunk", "result", "cancel", "event",
+                         "prompt_answer", "ping", "pong"})
 # Frames that carry a call id and must always have one.
-_ID_REQUIRED = frozenset({"call", "chunk", "result", "cancel"})
+_ID_REQUIRED = frozenset({"call", "chunk", "result", "cancel", "prompt_answer"})
 # Frames only the device may send, and only the gateway (direction guard on both ends).
 _FROM_DEVICE = frozenset({"hello", "chunk", "result", "event", "pong"})
-_FROM_GATEWAY = frozenset({"hello_ok", "call", "cancel", "ping"})
+_FROM_GATEWAY = frozenset({"hello_ok", "call", "cancel", "prompt_answer", "ping"})
 
 PROTOCOL_VERSION = 1
 
@@ -120,3 +122,9 @@ def build_error(call_id: str, error: str) -> dict[str, Any]:
 
 def build_chunk(call_id: str, data: str) -> dict[str, Any]:
     return {"t": "chunk", "id": call_id, "data": data}
+
+
+def build_prompt_answer(prompt_id: str, value: Any) -> dict[str, Any]:
+    """The gateway's answer to a device ``prompt_request`` event. ``value`` is the
+    prompt kind's answer shape (see toolhost/prompts.py); None means declined/expired."""
+    return {"t": "prompt_answer", "id": prompt_id, "value": value}

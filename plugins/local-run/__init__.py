@@ -42,6 +42,12 @@ _OVERRIDES: dict[str, tuple[str, str]] = {
     "search_files": ("file", "🔎"),
     "execute_code": ("code_execution", "🧮"),
     "browser_exec": ("browser-use", "🌐"),
+    # The follow-on browser surfaces must ride the SAME device as their browser_exec
+    # session: dialogs are answered on the task's supervisor, vault fills drive the
+    # live page — both are keyed by task_id, so routing them elsewhere is always wrong.
+    "browser_dialog": ("browser-cdp", "💬"),
+    "browser_vault": ("browser", "🔐"),
+    "browser_cdp": ("browser-cdp", "🧪"),
     "computer_use": ("computer_use", "🖱️"),
 }
 

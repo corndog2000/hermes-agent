@@ -1,14 +1,20 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { type Translations, useI18n } from '@/i18n'
 import { notifyError } from '@/store/notifications'
 import {
+  $browserDeps,
+  $browserDepsChecking,
+  $browserDepsProgress,
   $toolhostBridgeAvailable,
   $toolhostConfig,
   $toolhostStatus,
+  checkBrowserDeps,
   connectToolhost,
+  installBrowserDeps,
   setToolhostConfig,
   setToolhostEnabled
 } from '@/store/toolhost'
@@ -83,6 +89,7 @@ export function ToolhostPanel() {
           <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
             {toolhostStatusLine(t, status)}
           </div>
+          <BrowserDepsSection />
           <label className="grid gap-1.5">
             <span className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">
               {c.toolhostWsUrlLabel}
@@ -165,4 +172,111 @@ function toolhostStatusLine(t: Translations, status: ToolhostStatus): string {
     default:
       return c.toolhostStateStopped
   }
+}
+
+const MB = 1024 * 1024
+
+function megabytes(bytes: number): string {
+  return `${Math.max(1, Math.round(bytes / MB)).toLocaleString()} MB`
+}
+
+/**
+ * P4 first-run onboarding: what `browser_exec` still needs on this machine.
+ * "Browser engine" is browser-harness — a core dependency of the very runtime
+ * the ToolHost runs in, so it is only ever missing on a broken checkout; the
+ * real gate is a PM Chromium (~170 MB download). Node is optional (reported,
+ * installable, not required by browser_exec). The probe runs in the ToolHost's
+ * own python via `python -m toolhost deps` (electron/browser-deps.ts).
+ */
+function BrowserDepsSection() {
+  const { t } = useI18n()
+  const c = t.settings.config
+  const report = useStore($browserDeps)
+  const checking = useStore($browserDepsChecking)
+  const progress = useStore($browserDepsProgress)
+  const [installing, setInstalling] = useState(false)
+  const [includeNode, setIncludeNode] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!report && !checking) {
+      checkBrowserDeps().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : String(reason))
+      })
+    }
+  }, [report, checking])
+
+  const runInstall = async () => {
+    setInstalling(true)
+    setError(null)
+
+    try {
+      await installBrowserDeps(includeNode)
+    } catch (reason: unknown) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setInstalling(false)
+    }
+  }
+
+  if (checking && !report) {
+    return <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostBrowserChecking}</div>
+  }
+
+  if (!report) {
+    return (
+      <div className="grid gap-1.5">
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostBrowserTitle}</div>
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error ?? c.toolhostBrowserUnknown}</div>
+        <Button onClick={() => void checkBrowserDeps().catch(() => undefined)} size="sm" variant="outline">
+          {c.toolhostBrowserRetry}
+        </Button>
+      </div>
+    )
+  }
+
+  const missing = report.missing
+  const lowDisk = report.free_bytes !== null && report.free_bytes < report.estimated_bytes
+
+  if (report.ready && !installing) {
+    return (
+      <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+        {c.toolhostBrowserReady}
+      </div>
+    )
+  }
+
+  return (
+    <div className="grid gap-1.5">
+      <div className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">{c.toolhostBrowserTitle}</div>
+      <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+        {c.toolhostBrowserDesc}
+      </div>
+      {missing.length > 0 && (
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+          {c.toolhostBrowserMissing(missing.join(', '))}
+        </div>
+      )}
+      {report.free_bytes !== null && (
+        <div className={`text-[length:var(--conversation-caption-font-size)] ${lowDisk ? 'text-(--ui-warning)' : 'text-(--ui-text-tertiary)'}`}>
+          {c.toolhostBrowserDisk(megabytes(report.estimated_bytes), megabytes(report.free_bytes))}
+        </div>
+      )}
+      {report.node === null && (
+        <label className="flex items-center gap-2 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+          <input checked={includeNode} onChange={event => setIncludeNode(event.target.checked)} type="checkbox" />
+          {c.toolhostBrowserWithNode}
+        </label>
+      )}
+      {progress && (
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+          {c.toolhostBrowserProgress(progress.package, progress.stage, progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0)}
+        </div>
+      )}
+      {error && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error}</div>}
+      <Button disabled={installing || (missing.length === 0 && !(includeNode && report.node === null))} onClick={() => void runInstall()} size="sm" variant="outline">
+        {installing ? c.toolhostBrowserInstalling : c.toolhostBrowserInstall}
+      </Button>
+    </div>
+  )
 }

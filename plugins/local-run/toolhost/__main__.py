@@ -10,11 +10,19 @@ from __future__ import annotations
 import logging
 import signal
 import sys
+from typing import Optional
 
 logger = logging.getLogger("toolhost")
 
 
-def main() -> int:
+def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # ``python -m toolhost deps check|install`` answers the Desktop onboarding UI's
+    # browser-dependency questions on this machine and exits; it never dials the gateway.
+    if argv and argv[0] == "deps":
+        from .browser_deps import run as run_deps
+        return run_deps(argv[1:])
+
     from . import __version__
     from .client import ToolhostClient
     from .config import ConfigError, from_env, log_config

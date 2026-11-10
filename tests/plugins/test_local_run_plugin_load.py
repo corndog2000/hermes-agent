@@ -37,7 +37,8 @@ SCRIPT = textwrap.dedent("""
     def owners():
         out = {{}}
         for name in ("terminal", "process_manage", "read_file", "write_file", "patch",
-                     "search_files", "execute_code", "browser_exec", "computer_use"):
+                     "search_files", "execute_code", "browser_exec", "computer_use",
+                     "browser_dialog", "browser_vault", "browser_cdp"):
             entry = tr.registry.get_entry(name)
             out[name] = (entry.handler.__module__ or "") if entry else ""
         return out
@@ -51,7 +52,7 @@ SCRIPT = textwrap.dedent("""
     overridden = [n for n, m in owners_map.items() if "local_run" in m]
     print(f"RESULT load_secs={{load_secs:.1f}} overridden={{len(overridden)}}")
     assert load_secs < 9, f"plugin load hit the loader deadline: {{load_secs:.1f}}s"
-    assert len(overridden) == 9, f"only {{len(overridden)}} overrides installed: {{owners_map}}"
+    assert len(overridden) == 12, f"only {{len(overridden)}} overrides installed: {{owners_map}}"
 """)
 
 
@@ -84,4 +85,4 @@ def test_plugin_loads_and_overrides_under_real_manager(tmp_path, warm):
     output = _run(tmp_path, warm)
     assert "load timed out" not in output, "loader reported a timeout"
     line = next(l for l in output.splitlines() if l.startswith("RESULT"))
-    assert "overridden=9" in line, output
+    assert "overridden=12" in line, output

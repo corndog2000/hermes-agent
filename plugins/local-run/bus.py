@@ -35,6 +35,10 @@ TOOL_TIMEOUTS: dict[str, float] = {
     "search_files": 180.0,
     "execute_code": 600.0,
     "browser_exec": 900.0,
+    # Vault fills can park on a pane prompt (≤300s device-side wait) plus the page work.
+    "browser_vault": 360.0,
+    "browser_dialog": 60.0,
+    "browser_cdp": 330.0,
     "computer_use": 300.0,
 }
 
