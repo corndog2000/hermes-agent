@@ -1,0 +1,210 @@
+"""``local-run`` — run the agent's hands on a paired laptop, not the gateway.
+
+Overrides the machine-bound built-in tools (``terminal``/``process_manage``, file tools,
+``execute_code``, ``browser_exec``, ``computer_use``) with routing handlers that RPC the call
+over a dial-out WebSocket to the session's claimed online device (a headless Hermes ToolHost;
+the Hermes Desktop app supervises it). Sessions with no online device execute the saved
+built-in handler on the gateway and annotate the result — a chat from the phone never
+hard-fails because a laptop is asleep.
+
+Operator config (``plugins.entries.local-run.settings``):
+  token             shared bearer ToolHosts present (until device keys, P7); empty = open LAN
+  default_device    routing fallback when nothing is claimed / used last
+  fallback_to_gateway  true (default); false = 'no device' error to the model instead
+"""
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+import logging
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable
+
+logger = logging.getLogger("local-run")
+
+# Pin the host module under a loader-neutral key: __init__ runs as ``hermes_plugins.<slug>``
+# (or inside the plugin host child), api.py is loaded standalone — both must reach ONE
+# registry object without importing each other across namespaces.
+_HOST_KEY = "_hermes_localrun_host"
+
+# name -> (toolset, emoji) mirroring the built-ins' own registrations; presence in the
+# registry gates the override (skipped with a debug log when the built-in is absent).
+_OVERRIDES: dict[str, tuple[str, str]] = {
+    "terminal": ("terminal", "💻"),
+    "process_manage": ("terminal", "⚙️"),
+    "read_file": ("file", "📖"),
+    "write_file": ("file", "✍️"),
+    "patch": ("file", "🔧"),
+    "search_files": ("file", "🔎"),
+    "execute_code": ("code_execution", "🧮"),
+    "browser_exec": ("browser-use", "🌐"),
+    "computer_use": ("computer_use", "🖱️"),
+}
+
+
+def _load_sibling(name: str) -> ModuleType:
+    """Import ``plugins/local-run/<name>.py`` pinned under ``_hermes_localrun_<name>``.
+
+    The plugin dir name carries a hyphen and api.py is loaded standalone (no package), so
+    relative imports cannot be the only path; loading by file location under a pinned
+    sys.modules key gives every loader the same module object regardless of how it entered."""
+    key = f"_hermes_localrun_{name}"
+    module = sys.modules.get(key)
+    if module is not None:
+        return module
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"local-run: cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module  # protocol/host import each other by this key
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(key, None)
+        raise
+    return module
+
+
+def register(ctx) -> None:
+    """Capture the built-ins, bind config/state, and install the routing overrides."""
+    _load_sibling("protocol")  # pinned before bus: its fallback resolves it from sys.modules
+    host_module = _load_sibling("host")
+    bus_module = _load_sibling("bus")
+    host = host_module.get_host()
+    host.bind_config(ctx.get_config)
+    host.bind_persistence(lambda doc: ctx.state.set("claims_v2", doc), ctx.state.get("claims_v2", {}) or {})
+
+    # Tool modules self-register on import (model_tools import runs discovery); plugins can
+    # load before any turn has paid that cost, and an override without a captured original has
+    # no fallback. model_tools is imported by the agent loop anyway.
+    importlib.import_module("model_tools")
+
+    from tools.registry import registry
+
+    originals: dict[str, Callable] = {}
+    schemas: dict[str, dict] = {}
+    for name in _OVERRIDES:
+        # Implicit-scope lookup = exactly what registry.dispatch would call for this profile
+        # (overlay then global); capturing BEFORE registering our override is the whole point.
+        entry = registry.get_entry(name)
+        if entry is None:
+            logger.debug("local-run: built-in %s not registered here; no override", name)
+            continue
+        originals[name] = entry.handler
+        schemas[name] = entry.schema
+
+    def make_handler(tool_name: str):
+        def _handler(args, **kw):
+            return _route(ctx, host, bus_module, tool_name, args, kw, originals[tool_name])
+        return _handler
+
+    registered = []
+    for name, (toolset, emoji) in _OVERRIDES.items():
+        if name not in originals:
+            continue
+        # check_fn=None deliberately: the built-in's probe answers for the GATEWAY machine, but
+        # this tool now runs where the device is; a server without Chrome must still expose
+        # browser_exec to sessions whose laptop has it. Fallback carries the gateway's own
+        # failure message when neither can run. (registry TTL-caches check_fns process-wide.)
+        ctx.register_tool(
+            name=name, toolset=toolset, schema=schemas[name], handler=make_handler(name),
+            override=True, emoji=emoji,
+        )
+        registered.append(name)
+
+    ctx.register_cli_command(
+        name="local-run", help="Run agent tools on a paired laptop (device roster, claims, pairing)",
+        setup_fn=_setup_cli, handler_fn=_cli_command,
+        description=("Override machine-bound built-in tools and execute them on a claimed online "
+                     "device over the dial-out ToolHost socket; gateway fallback when none is online. "
+                     "See: hermes local-run status"))
+    ctx.on_unload(host_module.close_all)
+    logger.info("local-run: overriding %d built-in tool(s): %s", len(registered), ", ".join(registered))
+
+
+def _route(ctx, host, bus_module, tool_name: str, args: Any, kw: dict, original: Callable) -> str:
+    """One tool call: claimed online device → RPC; otherwise the gateway's own handler."""
+    from tools.registry import tool_error
+
+    if not isinstance(args, dict):
+        args = {}
+    session_key = kw.get("session_id") or kw.get("task_id")
+    default_device = str(host.config("default_device", "") or "")
+    device = host.route_device(session_key, default_device=default_device)
+    if device is None:
+        if not host.config("fallback_to_gateway", True):
+            return tool_error("local-run: no online local device and fallback_to_gateway is off")
+        result = original(args, **kw)
+        return _annotate_gateway(result)
+    try:
+        outcome = bus_module.dispatch_tool(
+            host, device, tool_name, args,
+            task_id=kw.get("task_id"), session_id=kw.get("session_id"))
+    except bus_module.DeviceUnavailable as exc:
+        if not host.config("fallback_to_gateway", True):
+            return tool_error(f"local-run: {exc}")
+        return _annotate_gateway(original(args, **kw))
+    if outcome.get("ok"):
+        payload = outcome.get("payload")
+        return payload if isinstance(payload, str) else str(payload)
+    return tool_error(outcome.get("error") or "device call failed")
+
+
+def _annotate_gateway(result: Any) -> str:
+    text = result if isinstance(result, str) else str(result)
+    return text + "\n[routed: ran on gateway server — no online local device for this session]"
+
+
+# ── CLI: hermes local-run {status,devices,claim,pair} ─────────────────────────
+def _setup_cli(subparser) -> None:
+    subs = subparser.add_subparsers(dest="local_run_command")
+    subs.add_parser("status", help="override state, settings, connected devices")
+    subs.add_parser("devices", help="device roster (from this process's registry)")
+    p_claim = subs.add_parser("claim", help="bind a session to a device")
+    p_claim.add_argument("session_key")
+    p_claim.add_argument("device_id", nargs="?", default=None, help="omit to clear the claim")
+    subs.add_parser("pair", help="print the ToolHost connection settings (token + ws url)")
+
+
+def _cli_command(args) -> int:
+    host = _load_sibling("host").get_host()
+    sub = getattr(args, "local_run_command", None)
+    if sub == "devices":
+        rows = host.devices()
+        if not rows:
+            print("no devices have connected to this gateway process")
+            return 0
+        for row in rows:
+            print(f"  {row['device_id']:<24} {row['name']:<20} {row['os']:<10} "
+                  f"{'online' if row['online'] else 'offline'}  host={row['host_version']}")
+        return 0
+    if sub == "claim":
+        host.claim(args.session_key, args.device_id)
+        print(f"session {args.session_key!r} → {args.device_id or '(cleared — last-used/default/gateway)'}")
+        return 0
+    if sub == "pair":
+        token = str(host.config("token", "") or "")
+        print("ToolHost environment (set these on the laptop, or let Hermes Desktop manage them):")
+        print("  LOCALRUN_WS_URL=wss://<gateway-host>/api/plugins/local-run/ws")
+        print(f"  LOCALRUN_TOKEN={token or '(unset — open LAN mode; set plugins.entries.local-run.settings.token)'}")
+        return 0
+    # status (and no subcommand)
+    print("local-run")
+    print(f"  overrides registered : {'yes' if sys.modules.get('model_tools') else 'yes (model_tools lazy)'}")
+    print(f"  fallback_to_gateway  : {host.config('fallback_to_gateway', True)}")
+    print(f"  default_device       : {host.config('default_device', '') or '(none)'}")
+    print(f"  token configured     : {bool(str(host.config('token', '') or ''))}")
+    rows = host.devices()
+    print(f"  devices online       : {sum(1 for r in rows if r['online'])} of {len(rows)}")
+    for row in rows:
+        print(f"    {row['device_id']:<24} {'online' if row['online'] else 'offline':<8} {row['name']}")
+    recent = host.audit()[-5:]
+    if recent:
+        print("  recent audit:")
+        for entry in recent:
+            print(f"    {entry}")
+    return 0

@@ -1,0 +1,20 @@
+name: local-run
+version: 2.0.0
+description: "Execute agent tools on a paired laptop instead of the gateway machine. Overrides terminal/process, file, code-execution, browser and computer-use built-ins and RPCs them over a dial-out WebSocket to a headless Hermes ToolHost (the Hermes Desktop app supervises it). Sessions with no online claimed device fall back to gateway execution, annotated — a phone chat never hard-fails. v1-compatible shared-bearer auth until device keys land (P7)."
+author: "@joesc (fork), NousResearch (plugin API)"
+kind: standalone
+api: api.py
+provides_tools:
+  - terminal
+  - process_manage
+  - read_file
+  - write_file
+  - patch
+  - search_files
+  - execute_code
+  - browser_exec
+  - computer_use
+config_keys:
+  - plugins.entries.local-run.settings.token
+  - plugins.entries.local-run.settings.default_device
+  - plugins.entries.local-run.settings.fallback_to_gateway
