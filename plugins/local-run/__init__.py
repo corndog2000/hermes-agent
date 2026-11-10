@@ -19,6 +19,7 @@ import importlib.util
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -70,7 +71,13 @@ def _load_sibling(name: str) -> ModuleType:
 
 
 def register(ctx) -> None:
-    """Capture the built-ins, bind config/state, and install the routing overrides."""
+    """Bind config/state + CLI, and install the routing overrides.
+
+    Must stay import-light: the plugin loader joins its deadline worker while holding the
+    module-namespace lock, so any heavy import inside ``register()`` (``model_tools`` costs
+    seconds) deadlocks against the lock and the load times out. When the built-ins are not
+    imported yet, a background thread pays that cost and installs the overrides late; the
+    agent loop imports them anyway before the first turn."""
     _load_sibling("protocol")  # pinned before bus: its fallback resolves it from sys.modules
     host_module = _load_sibling("host")
     bus_module = _load_sibling("bus")
@@ -78,11 +85,57 @@ def register(ctx) -> None:
     host.bind_config(ctx.get_config)
     host.bind_persistence(lambda doc: ctx.state.set("claims_v2", doc), ctx.state.get("claims_v2", {}) or {})
 
-    # Tool modules self-register on import (model_tools import runs discovery); plugins can
-    # load before any turn has paid that cost, and an override without a captured original has
-    # no fallback. model_tools is imported by the agent loop anyway.
-    importlib.import_module("model_tools")
+    ctx.register_cli_command(
+        name="local-run", help="Run agent tools on a paired laptop (device roster, claims, pairing)",
+        setup_fn=_setup_cli, handler_fn=_cli_command,
+        description=("Override machine-bound built-in tools and execute them on a claimed online "
+                     "device over the dial-out ToolHost socket; gateway fallback when none is online. "
+                     "See: hermes local-run status"))
+    ctx.on_unload(_make_on_unload(host_module))
 
+    if _install_overrides(ctx, host, bus_module):
+        return
+    threading.Thread(
+        target=_bootstrap_overrides, args=(ctx, host, bus_module),
+        name="local-run-override-install", daemon=True,
+    ).start()
+
+
+_install_lock = threading.Lock()
+_installed = False
+_unloaded = False
+
+
+def _make_on_unload(host_module: ModuleType) -> Callable[[], None]:
+    def _on_unload() -> None:
+        global _unloaded
+        _unloaded = True
+        host_module.close_all()
+    return _on_unload
+
+
+def _install_overrides(ctx, host, bus_module: ModuleType) -> bool:
+    """Capture the built-ins and register overrides now; False when the built-ins have not
+    been imported yet (their modules self-register on import)."""
+    if _installed or "tools.registry" not in sys.modules:
+        return False
+    with _install_lock:
+        if _installed or _unloaded:
+            return _installed
+        return _capture_and_register(ctx, host, bus_module)
+
+
+def _bootstrap_overrides(ctx, host, bus_module: ModuleType) -> None:
+    try:
+        importlib.import_module("model_tools")  # runs built-in discovery; heavy, off the load path
+    except Exception as exc:  # pragma: no cover - env-specific import failure
+        logger.warning("local-run: tool discovery failed (%s); overrides not installed", exc)
+        return
+    if not _install_overrides(ctx, host, bus_module):
+        logger.warning("local-run: built-in tools still absent; overrides not installed")
+
+
+def _capture_and_register(ctx, host, bus_module: ModuleType) -> bool:
     from tools.registry import registry
 
     originals: dict[str, Callable] = {}
@@ -92,19 +145,19 @@ def register(ctx) -> None:
         # (overlay then global); capturing BEFORE registering our override is the whole point.
         entry = registry.get_entry(name)
         if entry is None:
-            logger.debug("local-run: built-in %s not registered here; no override", name)
             continue
         originals[name] = entry.handler
         schemas[name] = entry.schema
+    if not originals:
+        return False
 
     def make_handler(tool_name: str):
         def _handler(args, **kw):
             return _route(ctx, host, bus_module, tool_name, args, kw, originals[tool_name])
         return _handler
 
-    registered = []
     for name, (toolset, emoji) in _OVERRIDES.items():
-        if name not in originals:
+        if name not in originals or _unloaded:
             continue
         # check_fn=None deliberately: the built-in's probe answers for the GATEWAY machine, but
         # this tool now runs where the device is; a server without Chrome must still expose
@@ -114,16 +167,11 @@ def register(ctx) -> None:
             name=name, toolset=toolset, schema=schemas[name], handler=make_handler(name),
             override=True, emoji=emoji,
         )
-        registered.append(name)
-
-    ctx.register_cli_command(
-        name="local-run", help="Run agent tools on a paired laptop (device roster, claims, pairing)",
-        setup_fn=_setup_cli, handler_fn=_cli_command,
-        description=("Override machine-bound built-in tools and execute them on a claimed online "
-                     "device over the dial-out ToolHost socket; gateway fallback when none is online. "
-                     "See: hermes local-run status"))
-    ctx.on_unload(host_module.close_all)
-    logger.info("local-run: overriding %d built-in tool(s): %s", len(registered), ", ".join(registered))
+    global _installed
+    _installed = True
+    logger.info("local-run: overriding %d built-in tool(s): %s",
+                len(originals), ", ".join(originals))
+    return True
 
 
 def _route(ctx, host, bus_module, tool_name: str, args: Any, kw: dict, original: Callable) -> str:
