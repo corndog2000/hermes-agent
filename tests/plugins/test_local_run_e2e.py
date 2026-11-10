@@ -116,7 +116,7 @@ def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeyp
     finally:
         sys.path.remove(str(PLUGIN_DIR))
 
-    cfg = toolhost.config.HostConfig.from_env(state_dir=tmp_path / "state")
+    cfg = toolhost.config.from_env()  # state dir = $HERMES_HOME/local-run (fixture temp)
     client = toolhost.client.ToolhostClient(cfg)
     client_thread = threading.Thread(target=client.run_forever, daemon=True)
     client_thread.start()
