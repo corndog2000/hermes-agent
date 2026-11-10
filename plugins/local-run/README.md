@@ -58,6 +58,10 @@ python -m toolhost    # from plugins/local-run/
 - **Auth** today is the shared bearer (v1-compatible); Ed25519 device keys + approval dialogs
   land in P7. `plugins.isolation: host` is unsupported for the WS route (websockets need the
   router in-process — see `web_server_dashboard.py`).
+- **Load order**: `register()` never imports `model_tools` (the plugin loader would deadlock
+  against its 10 s deadline and silently drop the overrides). Built-ins already imported →
+  overrides install synchronously; otherwise a bootstrap thread installs them ~2 s later.
+  The first agent turn imports `model_tools` anyway, so live traffic always routes.
 - **Frames**: JSON text messages (`protocol.py`, shared verbatim by device and gateway):
   `hello/hello_ok/call/chunk/result/cancel/event/ping/pong`. Gateway pings every 20 s; 65 s of
   silence drops the socket; reconnect resumes with live process ids.
