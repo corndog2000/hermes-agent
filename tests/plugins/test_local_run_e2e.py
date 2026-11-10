@@ -36,7 +36,7 @@ def gateway_server(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     for key in [k for k in sys.modules if k.startswith("_hermes_localrun_")]:
         del sys.modules[key]
-    import model_tools  # noqa: F401  real discovery: the built-ins under test
+    import model_tools
 
     spec = importlib.util.spec_from_file_location("_hermes_localrun_api_e2e", PLUGIN_DIR / "api.py")
     api = importlib.util.module_from_spec(spec)
@@ -103,7 +103,7 @@ def _install_overrides(plugin_init_spec_name="_hermes_localrun_init_e2e"):
 
 def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeypatch):
     host, port, _api = gateway_server
-    plugin, ctx = _install_overrides()
+    _plugin, ctx = _install_overrides()
     assert "terminal" in ctx.tools and "read_file" in ctx.tools
 
     # Real ToolHost client on a real thread, dialing the real server.
@@ -112,12 +112,13 @@ def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeyp
     monkeypatch.setenv("LOCALRUN_DEVICE_ID", "e2e-device")
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
-        import toolhost  # noqa: PLC0415
+        from toolhost import client as toolhost_client
+        from toolhost import config as toolhost_config
     finally:
         sys.path.remove(str(PLUGIN_DIR))
 
-    cfg = toolhost.config.from_env()  # state dir = $HERMES_HOME/local-run (fixture temp)
-    client = toolhost.client.ToolhostClient(cfg)
+    cfg = toolhost_config.from_env()  # state dir = $HERMES_HOME/local-run (fixture temp)
+    client = toolhost_client.ToolhostClient(cfg)
     client_thread = threading.Thread(target=client.run_forever, daemon=True)
     client_thread.start()
 

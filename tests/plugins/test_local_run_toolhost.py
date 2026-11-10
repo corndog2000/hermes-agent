@@ -23,7 +23,7 @@ def toolhost_config(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALRUN_TOKEN", "tok")
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
-        from toolhost import config  # noqa: PLC0415
+        from toolhost import config
         yield config
     finally:
         sys.path.remove(str(PLUGIN_DIR))
@@ -63,9 +63,9 @@ def toolhost_path(tmp_path, monkeypatch):
 
 
 def test_dispatch_runs_real_registry_tools(toolhost_path):
-    import model_tools  # noqa: F401  discovery fills the registry
+    import model_tools
 
-    from toolhost.dispatch import ToolDispatcher  # noqa: PLC0415
+    from toolhost.dispatch import ToolDispatcher
 
     d = ToolDispatcher()
     try:
@@ -80,9 +80,9 @@ def test_dispatch_runs_real_registry_tools(toolhost_path):
 
 
 def test_dispatch_timeout_returns_error_frame(toolhost_path):
-    import model_tools  # noqa: F401
+    import model_tools
 
-    from toolhost.dispatch import ToolDispatcher  # noqa: PLC0415
+    from toolhost.dispatch import ToolDispatcher
 
     d = ToolDispatcher()
     try:
