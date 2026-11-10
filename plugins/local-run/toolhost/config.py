@@ -16,34 +16,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from hermes_constants import get_hermes_home
-
 logger = logging.getLogger("toolhost")
 
 DEVICE_ID_FILE = "device_id"
 
 
-def state_dir() -> Path:
+def default_state_dir() -> Path:
     """``<HERMES_HOME>/local-run/`` — resolved at call time so each served profile
-    gets its own state (never a module constant)."""
+    gets its own state (never a module constant). Late import so a patch on
+    ``hermes_constants.get_hermes_home`` is honored here too."""
+    from hermes_constants import get_hermes_home
     return Path(get_hermes_home()) / "local-run"
 
 
 class ConfigError(RuntimeError):
     """Launch configuration is unusable (e.g. ``LOCALRUN_WS_URL`` missing)."""
-
-
-@dataclass
-class HostConfig:
-    ws_url: str
-    token: str
-    device_id: str
-    device_name: str
-    state_dir: Path = field(default_factory=state_dir)
-
-    @property
-    def log_path(self) -> Path:
-        return self.state_dir / "toolhost.log"
 
 
 def _load_or_create_device_id(directory: Path) -> str:
@@ -67,22 +54,41 @@ def _load_or_create_device_id(directory: Path) -> str:
     return device_id
 
 
+@dataclass
+class HostConfig:
+    ws_url: str
+    token: str
+    device_id: str
+    device_name: str
+    state_dir: Path = field(default_factory=default_state_dir)
+
+    @classmethod
+    def from_env(cls, environ: Optional[dict] = None,
+                 state_dir: Optional[Path] = None) -> "HostConfig":
+        env = os.environ if environ is None else environ
+        ws_url = env.get("LOCALRUN_WS_URL", "").strip()
+        if not ws_url:
+            raise ConfigError(
+                "LOCALRUN_WS_URL is required (e.g. wss://host/api/plugins/local-run/ws)")
+        directory = Path(state_dir) if state_dir is not None else default_state_dir()
+        device_id = env.get("LOCALRUN_DEVICE_ID", "").strip() or _load_or_create_device_id(directory)
+        device_name = env.get("LOCALRUN_DEVICE_NAME", "").strip() or socket.gethostname()
+        return cls(
+            ws_url=ws_url,
+            token=env.get("LOCALRUN_TOKEN", ""),
+            device_id=device_id,
+            device_name=device_name,
+            state_dir=directory,
+        )
+
+    @property
+    def log_path(self) -> Path:
+        return self.state_dir / "toolhost.log"
+
+
 def from_env(environ: Optional[dict] = None) -> HostConfig:
-    env = os.environ if environ is None else environ
-    ws_url = env.get("LOCALRUN_WS_URL", "").strip()
-    if not ws_url:
-        raise ConfigError(
-            "LOCALRUN_WS_URL is required (e.g. wss://host/api/plugins/local-run/ws)")
-    directory = state_dir()
-    device_id = env.get("LOCALRUN_DEVICE_ID", "").strip() or _load_or_create_device_id(directory)
-    device_name = env.get("LOCALRUN_DEVICE_NAME", "").strip() or socket.gethostname()
-    return HostConfig(
-        ws_url=ws_url,
-        token=env.get("LOCALRUN_TOKEN", ""),
-        device_id=device_id,
-        device_name=device_name,
-        state_dir=directory,
-    )
+    """Module-level convenience wrapper over :meth:`HostConfig.from_env`."""
+    return HostConfig.from_env(environ)
 
 
 def log_config(config: HostConfig) -> None:
