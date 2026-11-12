@@ -9,6 +9,7 @@ import type { HudModifierApi } from '../electron/hud-modifier-types'
 import type { MachineProfile } from '../electron/machine-profile'
 import type { HermesNotification } from '../electron/notification-types'
 import type { KeepAwakeMode } from '../electron/power-save'
+import type { ComputerUseEvent, ComputerUseReport } from '../electron/toolhost-computer-use'
 import type { ToolhostConfig } from '../electron/toolhost-config'
 import type { ToolhostStatus } from '../electron/toolhost-supervisor'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
@@ -442,7 +443,8 @@ declare global {
       /** The machine's ToolHost supervisor (electron/toolhost-supervisor.ts):
        *  status, the enable toggle, and the gateway WS URL / token fields.
        *  Plus P4: the browser-dependency probe (electron/browser-deps.ts) and
-       *  the vault-prompt watcher (electron/toolhost-prompts.ts). */
+       *  the vault-prompt watcher (electron/toolhost-prompts.ts); plus P5: the
+       *  Computer-Use probe (electron/toolhost-computer-use.ts). */
       toolhost?: {
         getConfig: () => Promise<ToolhostConfig>
         getStatus: () => Promise<ToolhostStatus>
@@ -452,6 +454,10 @@ declare global {
         browserCheck: () => Promise<BrowserDepsReport>
         browserInstall: (withNode: boolean) => Promise<BrowserDepsReport>
         onBrowserProgress: (callback: (progress: BrowserDepsProgress) => void) => () => void
+        computerUseCheck: () => Promise<ComputerUseReport>
+        computerUseInstall: () => Promise<ComputerUseReport>
+        computerUseGrant: () => Promise<ComputerUseReport>
+        onComputerUseEvent: (callback: (event: ComputerUseEvent) => void) => () => void
         getDeviceId: () => Promise<string | null>
       }
       setDisableF12?: (blocked: boolean) => void

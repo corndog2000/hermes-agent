@@ -23,6 +23,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         from .browser_deps import run as run_deps
         return run_deps(argv[1:])
 
+    # ``python -m toolhost computer-use check|install|grant`` — the P5 Computer-Use
+    # onboarding surface (cua-driver readiness/install + macOS TCC grants), same pattern.
+    if argv and argv[0] == "computer-use":
+        from .computer_use_deps import run as run_computer_use
+        return run_computer_use(argv[1:])
+
     from . import __version__
     from .client import ToolhostClient
     from .config import ConfigError, from_env, log_config

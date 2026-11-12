@@ -454,6 +454,17 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
 
       return () => ipcRenderer.removeListener('hermes:toolhost:browser-progress', listener)
     },
+    // P5 Computer Use onboarding: `python -m toolhost computer-use ...` through main.
+    computerUseCheck: () => ipcRenderer.invoke('hermes:toolhost:computer-use-check'),
+    computerUseInstall: () => ipcRenderer.invoke('hermes:toolhost:computer-use-install'),
+    computerUseGrant: () => ipcRenderer.invoke('hermes:toolhost:computer-use-grant'),
+    onComputerUseEvent: callback => {
+      const listener = (_event, event) => callback(event)
+
+      ipcRenderer.on('hermes:toolhost:computer-use-event', listener)
+
+      return () => ipcRenderer.removeListener('hermes:toolhost:computer-use-event', listener)
+    },
     // P4 vault prompts: this machine's toolhost device id (the queue itself rides
     // the app's plugin REST door; the id scopes it to prompts THIS window raised).
     getDeviceId: () => ipcRenderer.invoke('hermes:toolhost:get-device-id')

@@ -996,6 +996,25 @@ export interface Translations extends NoticeTranslations {
       toolhostBrowserProgress: (package_: string, stage: string, percent: number) => string
       toolhostBrowserInstall: string
       toolhostBrowserInstalling: string
+      toolhostCuTitle: string
+      toolhostCuDesc: string
+      toolhostCuChecking: string
+      toolhostCuUnknown: string
+      toolhostCuRetry: string
+      toolhostCuReady: string
+      toolhostCuNotSupported: string
+      toolhostCuMissingDriver: (packages: string) => string
+      toolhostCuDisk: (needed: string, free: string) => string
+      toolhostCuInstallDriver: string
+      toolhostCuInstalling: string
+      toolhostCuProgress: (package_: string, stage: string, percent: number) => string
+      toolhostCuWayland: string
+      toolhostCuRecheck: string
+      toolhostCuGrantTitle: string
+      toolhostCuGrantDesc: string
+      toolhostCuGrantButton: string
+      toolhostCuGrantRunning: string
+      toolhostCuHealthFailed: string
       none: string
       noneParen: string
       builtinOnly: string

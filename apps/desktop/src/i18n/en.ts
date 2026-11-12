@@ -1197,6 +1197,30 @@ export const en: Translations = {
         `${package_}: ${stage}${percent > 0 ? ` ${percent}%` : ''}`,
       toolhostBrowserInstall: 'Install browser',
       toolhostBrowserInstalling: 'Installing…',
+      toolhostCuTitle: 'Computer use driver',
+      toolhostCuDesc:
+        'computer_use takes background screenshots and drives input on this machine without stealing your cursor. The driver (cua-driver) downloads once (~150 MB).',
+      toolhostCuChecking: 'Checking computer use…',
+      toolhostCuUnknown: 'Could not check computer use on this machine.',
+      toolhostCuRetry: 'Retry check',
+      toolhostCuReady: 'Computer use is ready on this machine.',
+      toolhostCuNotSupported: 'Computer use is not available on this platform.',
+      toolhostCuMissingDriver: packages => `Missing: ${packages}.`,
+      toolhostCuDisk: (needed, free) =>
+        `Install needs about ${needed}; ${free} free in the Hermes tool store.`,
+      toolhostCuInstallDriver: 'Install driver',
+      toolhostCuInstalling: 'Installing…',
+      toolhostCuProgress: (package_, stage, percent) =>
+        `${package_}: ${stage}${percent > 0 ? ` ${percent}%` : ''}`,
+      toolhostCuWayland:
+        'Wayland session: computer use works best under X11 (or enable computer_use.native_wayland in config).',
+      toolhostCuRecheck: 'Re-check readiness',
+      toolhostCuGrantTitle: 'macOS permissions for Computer Use',
+      toolhostCuGrantDesc:
+        'CuaDriver needs Accessibility (input) and Screen Recording (captures) in System Settings → Privacy & Security.',
+      toolhostCuGrantButton: 'Grant permissions',
+      toolhostCuGrantRunning: 'Waiting for macOS — approve CuaDriver in the dialog / System Settings…',
+      toolhostCuHealthFailed: 'The driver is installed but reporting problems:',
       none: 'None',
       noneParen: '(none)',
       builtinOnly: 'Built-in only',

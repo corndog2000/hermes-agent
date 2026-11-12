@@ -9,12 +9,19 @@ import {
   $browserDeps,
   $browserDepsChecking,
   $browserDepsProgress,
+  $computerUse,
+  $computerUseChecking,
+  $computerUseEvent,
+  $computerUseGrantLines,
   $toolhostBridgeAvailable,
   $toolhostConfig,
   $toolhostStatus,
   checkBrowserDeps,
+  checkComputerUse,
   connectToolhost,
+  grantComputerUse,
   installBrowserDeps,
+  installComputerUse,
   setToolhostConfig,
   setToolhostEnabled
 } from '@/store/toolhost'
@@ -90,6 +97,7 @@ export function ToolhostPanel() {
             {toolhostStatusLine(t, status)}
           </div>
           <BrowserDepsSection />
+          <ComputerUseSection />
           <label className="grid gap-1.5">
             <span className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">
               {c.toolhostWsUrlLabel}
@@ -277,6 +285,155 @@ function BrowserDepsSection() {
       <Button disabled={installing || (missing.length === 0 && !(includeNode && report.node === null))} onClick={() => void runInstall()} size="sm" variant="outline">
         {installing ? c.toolhostBrowserInstalling : c.toolhostBrowserInstall}
       </Button>
+    </div>
+  )
+}
+
+/**
+ * P5 Computer-Use onboarding: what `computer_use` still needs on this machine.
+ * The gate is the pinned cua-driver binary (~150 MB via pm); on macOS the TCC
+ * grants (Accessibility + Screen Recording) are the second gate and the driver
+ * itself raises the system dialog via `permissions grant`; on Linux a plain
+ * Wayland session gets the plan's detect+warn. The probe runs in the ToolHost's
+ * own python via `python -m toolhost computer-use` (electron/toolhost-computer-use.ts).
+ */
+function ComputerUseSection() {
+  const { t } = useI18n()
+  const c = t.settings.config
+  const report = useStore($computerUse)
+  const checking = useStore($computerUseChecking)
+  const liveEvent = useStore($computerUseEvent)
+  const grantLines = useStore($computerUseGrantLines)
+  const [busy, setBusy] = useState<'grant' | 'install' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!report && !checking) {
+      checkComputerUse().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : String(reason))
+      })
+    }
+  }, [report, checking])
+
+  const run = async (op: 'grant' | 'install') => {
+    setBusy(op)
+    setError(null)
+
+    try {
+      if (op === 'grant') {
+        await grantComputerUse()
+      } else {
+        await installComputerUse()
+      }
+    } catch (reason: unknown) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (checking && !report) {
+    return <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuChecking}</div>
+  }
+
+  if (!report) {
+    return (
+      <div className="grid gap-1.5">
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuTitle}</div>
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error ?? c.toolhostCuUnknown}</div>
+        <Button onClick={() => void checkComputerUse().catch(() => undefined)} size="sm" variant="outline">
+          {c.toolhostCuRetry}
+        </Button>
+      </div>
+    )
+  }
+
+  const waylandWarn = report.warnings.includes('wayland_x11_recommended')
+  // cua-driver's doctor JSON uses ok/fail/skip (permissions._doctor passes it
+  // through verbatim); anything not ok/skip is a problem row the operator should see.
+  const failedChecks = report.checks.filter(row => row.status !== 'ok' && row.status !== 'skip')
+  const needsGrants = report.can_grant && report.accessibility !== true
+  const needsInstall = !report.installed
+  const lowDisk = report.free_bytes !== null && report.free_bytes < report.estimated_bytes
+
+  if (report.ready === true && !waylandWarn) {
+    return (
+      <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+        {c.toolhostCuReady}
+      </div>
+    )
+  }
+
+  return (
+    <div className="grid gap-1.5">
+      <div className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">{c.toolhostCuTitle}</div>
+      {!report.platform_supported && (
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuNotSupported}</div>
+      )}
+      {needsInstall && (
+        <>
+          <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuDesc}</div>
+          {report.missing.length > 0 && (
+            <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+              {c.toolhostCuMissingDriver(report.missing.join(', '))}
+            </div>
+          )}
+          {report.free_bytes !== null && (
+            <div className={`text-[length:var(--conversation-caption-font-size)] ${lowDisk ? 'text-(--ui-warning)' : 'text-(--ui-text-tertiary)'}`}>
+              {c.toolhostCuDisk(megabytes(report.estimated_bytes), megabytes(report.free_bytes))}
+            </div>
+          )}
+          {busy === 'install' && liveEvent?.kind === 'progress' && (
+            <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+              {c.toolhostCuProgress(liveEvent.package, liveEvent.stage, liveEvent.total > 0 ? Math.min(100, Math.round((liveEvent.done / liveEvent.total) * 100)) : 0)}
+            </div>
+          )}
+          <Button disabled={busy !== null} onClick={() => void run('install')} size="sm" variant="outline">
+            {busy === 'install' ? c.toolhostCuInstalling : c.toolhostCuInstallDriver}
+          </Button>
+        </>
+      )}
+      {!needsInstall && report.ready !== true && (
+        <>
+          {needsGrants && (
+            <div className="grid gap-1.5">
+              <div className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">{c.toolhostCuGrantTitle}</div>
+              <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantDesc}</div>
+              {busy === 'grant' && (
+                <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantRunning}</div>
+              )}
+              {grantLines.length > 0 && (
+                <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+                  {grantLines.join('\n')}
+                </pre>
+              )}
+              <Button disabled={busy !== null} onClick={() => void run('grant')} size="sm" variant="outline">
+                {busy === 'grant' ? c.toolhostCuGrantRunning : c.toolhostCuGrantButton}
+              </Button>
+            </div>
+          )}
+          {failedChecks.length > 0 && (
+            <div className="grid gap-0.5">
+              <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuHealthFailed}</div>
+              {failedChecks.map(row => (
+                <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)" key={row.label}>
+                  {row.label}: {row.message}
+                </div>
+              ))}
+            </div>
+          )}
+          <div>
+            <Button disabled={busy !== null} onClick={() => void checkComputerUse().catch(() => undefined)} size="sm" variant="outline">
+              {c.toolhostCuRecheck}
+            </Button>
+          </div>
+        </>
+      )}
+      {waylandWarn && (
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuWayland}</div>
+      )}
+      {report.ready === true && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuReady}</div>}
+      {error && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error}</div>}
     </div>
   )
 }

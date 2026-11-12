@@ -587,6 +587,7 @@ import { installSystemCaTrust } from './system-ca'
 import { terminalGatewayTarget } from './terminal-gateway-target'
 import { registerTerminalIpc } from './terminal-ipc'
 import { applyTitleBarOverlay, isHexColor, nativeOverlayWidth, titleBarOverlayOptions } from './titlebar-overlay-width'
+import { createComputerUseManager } from './toolhost-computer-use'
 import { readToolhostConfig, type ToolhostConfig } from './toolhost-config'
 import { registerToolhostIpc } from './toolhost-ipc'
 import { resolveToolhostRuntime } from './toolhost-runtime'
@@ -11398,6 +11399,7 @@ const backendShutdown = createBackendShutdownCoordinator(async (): Promise<void>
   // The ToolHost child is ours outright — it dies with the app, never survives as an orphan.
   await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhostSupervisor.stop()], 7_000)
   toolhostBrowserDeps.stop()
+  toolhostComputerUse.stop()
 
   reapInstallRootedStragglers(Number.isInteger(primary?.pid) ? [primary.pid] : [])
 
@@ -16241,6 +16243,15 @@ const toolhostBrowserDeps = createBrowserDepsManager({
   spawn
 })
 
+// P5: the Computer-Use probe (checks/installs cua-driver via pm in the
+// toolhost's own runtime; macOS TCC grants ride `cua-driver permissions grant`).
+const toolhostComputerUse = createComputerUseManager({
+  env: process.env,
+  log: rememberLog,
+  resolveRuntime: toolhostResolveRuntime,
+  spawn
+})
+
 registerToolhostIpc({
   afterConfigSaved: async () => {
     applyToolhostEnv()
@@ -16252,6 +16263,7 @@ registerToolhostIpc({
     }
   },
   browserDeps: toolhostBrowserDeps,
+  computerUse: toolhostComputerUse,
   deviceDir: path.join(HERMES_HOME, 'local-run'),
   ipcMain,
   preferencesFile: toolhostPreferencesFile,

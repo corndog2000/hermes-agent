@@ -1,6 +1,7 @@
-// ToolHost IPC (toolhost-supervisor.ts / toolhost-config.ts / browser-deps.ts) for
-// the renderer: status reads, the enable toggle, the gateway WS URL + token
-// fields, the browser-dependency probe, and this machine's toolhost device id.
+// ToolHost IPC (toolhost-supervisor.ts / toolhost-config.ts / browser-deps.ts /
+// toolhost-computer-use.ts) for the renderer: status reads, the enable toggle,
+// the gateway WS URL + token fields, the browser-dependency probe, the Computer
+// Use probe, and this machine's toolhost device id.
 // Persisting goes through the machine ui-preferences store; every supervisor
 // state change is pushed to all windows as `hermes:toolhost:status`
 // (ui-preferences' broadcast pattern).
@@ -10,6 +11,7 @@ import { readFile } from 'node:fs/promises'
 import { BrowserWindow } from 'electron'
 
 import type { BrowserDepsManager, BrowserDepsReport } from './browser-deps'
+import type { ComputerUseManager, ComputerUseReport } from './toolhost-computer-use'
 import type { ToolhostConfig, ToolhostConfigPatch } from './toolhost-config'
 import { readToolhostConfig, writeToolhostConfig } from './toolhost-config'
 import type { ToolhostSupervisor } from './toolhost-supervisor'
@@ -23,6 +25,8 @@ export interface ToolhostIpcDeps {
   supervisor: ToolhostSupervisor
   /** The P4 browser-dependency probe (electron/browser-deps.ts). */
   browserDeps: BrowserDepsManager
+  /** The P5 Computer-Use probe (electron/toolhost-computer-use.ts). */
+  computerUse: ComputerUseManager
   /** The machine store file (`uiPreferencesPath(uiPreferencesRoot(home))`). */
   preferencesFile: string
   /** `<HERMES_HOME>/local-run` — where the toolhost persists `device_id`. */
@@ -46,7 +50,7 @@ const patchFrom = (payload: unknown): ToolhostConfigPatch => {
   return patch
 }
 
-export function registerToolhostIpc({ afterConfigSaved, browserDeps, deviceDir, ipcMain, preferencesFile, supervisor }: ToolhostIpcDeps): void {
+export function registerToolhostIpc({ afterConfigSaved, browserDeps, computerUse, deviceDir, ipcMain, preferencesFile, supervisor }: ToolhostIpcDeps): void {
   supervisor.onStatusChanged(status => {
     for (const window of BrowserWindow.getAllWindows()) {
       // A quit-time state change can race window teardown; a dead window
@@ -61,6 +65,14 @@ export function registerToolhostIpc({ afterConfigSaved, browserDeps, deviceDir, 
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) {
         window.webContents.send('hermes:toolhost:browser-progress', progress)
+      }
+    }
+  })
+
+  computerUse.onEvent(event => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) {
+        window.webContents.send('hermes:toolhost:computer-use-event', event)
       }
     }
   })
@@ -91,6 +103,11 @@ export function registerToolhostIpc({ afterConfigSaved, browserDeps, deviceDir, 
 
     return await browserDeps.install(withNode)
   })
+
+  // ── P5: Computer Use onboarding (cua-driver install + macOS grants) ─────
+  ipcMain.handle('hermes:toolhost:computer-use-check', async (): Promise<ComputerUseReport> => computerUse.check())
+  ipcMain.handle('hermes:toolhost:computer-use-install', async () => computerUse.install())
+  ipcMain.handle('hermes:toolhost:computer-use-grant', async () => computerUse.grant())
 
   // The prompt queue itself rides the app's plugin REST door (auth/profile scope
   // like every other plugin call); the renderer only needs this window's device

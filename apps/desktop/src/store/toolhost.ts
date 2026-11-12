@@ -3,6 +3,7 @@ import { atom } from 'nanostores'
 import { pluginRest } from '@/api/plugins'
 
 import { type BrowserDepsProgress, type BrowserDepsReport } from '../../electron/browser-deps'
+import { type ComputerUseEvent, type ComputerUseReport } from '../../electron/toolhost-computer-use'
 import type { ToolhostConfig } from '../../electron/toolhost-config'
 import { filterOwnPrompts, type ToolhostPrompt } from '../../electron/toolhost-prompts'
 import type { ToolhostStatus } from '../../electron/toolhost-supervisor'
@@ -19,6 +20,13 @@ export const $toolhostBridgeAvailable = atom(bridge !== undefined)
 export const $browserDeps = atom<BrowserDepsReport | null>(null)
 export const $browserDepsChecking = atom(false)
 export const $browserDepsProgress = atom<BrowserDepsProgress | null>(null)
+/** P5: the last Computer-Use readiness report (null = never checked on this run). */
+export const $computerUse = atom<ComputerUseReport | null>(null)
+export const $computerUseChecking = atom(false)
+/** Live install progress / grant CLI output while a long op runs. */
+export const $computerUseEvent = atom<ComputerUseEvent | null>(null)
+/** The grant CLI's guidance lines for the current/last grant attempt. */
+export const $computerUseGrantLines = atom<string[]>([])
 /** P4: vault prompts the gateway holds for THIS device (modal queue). The queue is
  *  polled from here through the app's plugin REST door (`/api/plugins/local-run/
  *  prompts`) — same auth/profile scope as every other plugin call — but only while
@@ -72,6 +80,13 @@ export function connectToolhost(): void {
   subscribed = true
   bridge.onStatus(status => $toolhostStatus.set(status))
   bridge.onBrowserProgress(progress => $browserDepsProgress.set(progress))
+  bridge.onComputerUseEvent(event => {
+    $computerUseEvent.set(event)
+
+    if (event.kind === 'grant_line') {
+      $computerUseGrantLines.set([...$computerUseGrantLines.get(), event.line])
+    }
+  })
   $toolhostStatus.subscribe(status => setToolhostPromptPolling(status?.state === 'running'))
 
   bridge
@@ -118,6 +133,63 @@ export async function installBrowserDeps(withNode: boolean): Promise<BrowserDeps
     return report
   } finally {
     $browserDepsProgress.set(null)
+  }
+}
+
+/** Runs the `toolhost computer-use check` probe into $computerUse; throws on failure. */
+export async function checkComputerUse(): Promise<ComputerUseReport> {
+  if (!bridge) {
+    throw new Error('toolhost bridge unavailable')
+  }
+
+  $computerUseChecking.set(true)
+
+  try {
+    const report = await bridge.computerUseCheck()
+    $computerUse.set(report)
+
+    return report
+  } finally {
+    $computerUseChecking.set(false)
+  }
+}
+
+/** pm-ensures the pinned cua-driver on this machine; streams progress into $computerUseEvent. */
+export async function installComputerUse(): Promise<ComputerUseReport> {
+  if (!bridge) {
+    throw new Error('toolhost bridge unavailable')
+  }
+
+  $computerUseEvent.set(null)
+
+  try {
+    const report = await bridge.computerUseInstall()
+    $computerUse.set(report)
+
+    return report
+  } finally {
+    $computerUseEvent.set(null)
+  }
+}
+
+/** macOS: runs `cua-driver permissions grant`, streaming the driver's guidance
+ *  lines into $computerUseGrantLines; resolves with the post-grant readiness
+ *  report (TCC needs a moment after the dialog — the panel offers a re-check). */
+export async function grantComputerUse(): Promise<ComputerUseReport> {
+  if (!bridge) {
+    throw new Error('toolhost bridge unavailable')
+  }
+
+  $computerUseEvent.set(null)
+  $computerUseGrantLines.set([])
+
+  try {
+    const report = await bridge.computerUseGrant()
+    $computerUse.set(report)
+
+    return report
+  } finally {
+    $computerUseEvent.set(null)
   }
 }
 
