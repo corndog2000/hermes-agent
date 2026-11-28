@@ -112,7 +112,6 @@ import {
 import { decideBootstrapRepair } from './bootstrap-repair-guard'
 import { runBootstrap } from './bootstrap-runner'
 import { bootstrapSnapshot } from './bootstrap-state'
-import { createBrowserDepsManager } from './browser-deps'
 import {
   BROWSER_WINDOW_HEIGHT,
   BROWSER_WINDOW_MIN_HEIGHT,
@@ -152,6 +151,7 @@ import {
   authModeFromStatus,
   buildGatewayWsUrl,
   buildGatewayWsUrlWithTicket,
+  buildLocalRunWsUrl,
   connectionScopeKey,
   cookiesHaveLiveSession,
   cookiesHaveSession,
@@ -172,6 +172,7 @@ import {
   type ProfileRouteOptions,
   profileSshOverride,
   type RegistryBackendRequestScope,
+  remoteRequestMatchesBaseUrl,
   resolveAuthMode,
   resolveProfileApiRequest,
   resolveProfileBackendRoute,
@@ -314,7 +315,6 @@ import {
   resolveRequestedPathForIpc,
   resolveTimeoutMs,
   SAFE_STORAGE_ENCODING,
-  TEXT_PREVIEW_SOURCE_MAX_BYTES,
   tightenSecretFileMode,
   writeSecretFileAtomic
 } from './hardening'
@@ -597,12 +597,9 @@ import { registerStreamWorkClock } from './stream-work-clock'
 import { installSystemCaTrust } from './system-ca'
 import { terminalGatewayTarget } from './terminal-gateway-target'
 import { registerTerminalIpc } from './terminal-ipc'
+import { looksBinary, PREVIEW_LANGUAGE_BY_EXT, registerTextPreviewIpc, TEXT_PREVIEW_MAX_BYTES } from './text-preview-ipc'
 import { applyTitleBarOverlay, isHexColor, nativeOverlayWidth, titleBarOverlayOptions } from './titlebar-overlay-width'
-import { createComputerUseManager } from './toolhost-computer-use'
-import { readToolhostConfig, type ToolhostConfig } from './toolhost-config'
-import { registerToolhostIpc } from './toolhost-ipc'
-import { resolveToolhostRuntime } from './toolhost-runtime'
-import { createToolhostSupervisor } from './toolhost-supervisor'
+import { createToolhostBoot } from './toolhost-boot'
 import {
   applyWindowsBackdrop,
   defaultTranslucencyState,
@@ -618,7 +615,7 @@ import {
   windowOpacityFor,
   windowOpacityOptions
 } from './translucency'
-import { uiPreferencesPath, uiPreferencesRoot } from './ui-preferences'
+import { uiPreferencesRoot } from './ui-preferences'
 import { registerMachineUiPreferences } from './ui-preferences-ipc'
 import {
   UPDATE_HANDOFF_DWELL_MS,
@@ -1686,63 +1683,6 @@ const MEDIA_MIME_TYPES = {
 const PREVIEW_HTML_EXTENSIONS = new Set(['.html', '.htm'])
 const PREVIEW_PDF_EXTENSIONS = new Set(['.pdf'])
 const PREVIEW_WATCH_DEBOUNCE_MS = 120
-const TEXT_PREVIEW_MAX_BYTES = 512 * 1024
-
-const PREVIEW_LANGUAGE_BY_EXT = {
-  '.c': 'c',
-  '.conf': 'ini',
-  '.cpp': 'cpp',
-  '.css': 'css',
-  '.csv': 'csv',
-  '.go': 'go',
-  '.graphql': 'graphql',
-  '.h': 'c',
-  '.hpp': 'cpp',
-  '.html': 'html',
-  '.java': 'java',
-  '.js': 'javascript',
-  '.json': 'json',
-  '.jsx': 'jsx',
-  '.kt': 'kotlin',
-  '.lua': 'lua',
-  '.md': 'markdown',
-  '.mjs': 'javascript',
-  '.py': 'python',
-  '.rb': 'ruby',
-  '.rs': 'rust',
-  '.sh': 'shell',
-  '.sql': 'sql',
-  '.svg': 'xml',
-  '.toml': 'toml',
-  '.ts': 'typescript',
-  '.tsx': 'tsx',
-  '.txt': 'text',
-  '.xml': 'xml',
-  '.yaml': 'yaml',
-  '.yml': 'yaml',
-  '.zsh': 'shell'
-}
-
-function looksBinary(buffer) {
-  if (!buffer.length) {
-    return false
-  }
-
-  let suspicious = 0
-
-  for (const byte of buffer) {
-    if (byte === 0) {
-      return true
-    }
-
-    // Allow common whitespace controls: tab, LF, CR.
-    if (byte < 32 && byte !== 9 && byte !== 10 && byte !== 13) {
-      suspicious += 1
-    }
-  }
-
-  return suspicious / buffer.length > 0.12
-}
 
 function previewFileMetadata(filePath, mimeType) {
   let byteSize = 0
@@ -8146,6 +8086,35 @@ function installRemoteHeaderRulesOnSession(sess) {
         return
       }
 
+      // Dev-server runs only: gateway deployments fronting the WS endpoint commonly
+      // reject an upgrade whose Origin names the Vite dev server (the packaged app
+      // presents `file://`, which is allowlisted; a loopback dev origin is not a
+      // deployment-trustable identity and edge policy 403s it before open — the
+      // "WebSocket error before open" boot failure). Upstream already drops Origin
+      // on native one-use dials for the same reason; extend that to remote WS dials
+      // when the renderer itself is a dev server. Loopback targets are untouched.
+      if (DEV_SERVER && details.resourceType === 'webSocket') {
+        try {
+          const host = new URL(details.url).hostname
+
+          if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]') {
+            const headers = { ...details.requestHeaders }
+
+            for (const key of Object.keys(headers)) {
+              if (key.toLowerCase() === 'origin') {
+                delete headers[key]
+              }
+            }
+
+            callback({ requestHeaders: headers })
+
+            return
+          }
+        } catch {
+          // Malformed URL: fall through to the normal remote-header path.
+        }
+      }
+
       applyRemoteRequestHeaders(details, callback, headersForRemoteRequest, injectedByRequest)
     })
 
@@ -11162,9 +11131,9 @@ const backendShutdown = createBackendShutdownCoordinator(async (): Promise<void>
 
   // Bounded: a backend that ignores SIGTERM must not wedge app quit (main's 7 s teardown budget).
   // The ToolHost child is ours outright — it dies with the app, never survives as an orphan.
-  await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhostSupervisor.stop()], 7_000)
-  toolhostBrowserDeps.stop()
-  toolhostComputerUse.stop()
+  await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhost.supervisor.stop()], 7_000)
+  toolhost.browserDeps.stop()
+  toolhost.computerUse.stop()
 
   reapInstallRootedStragglers(Number.isInteger(primary?.pid) ? [primary.pid] : [])
 
@@ -15848,67 +15817,9 @@ ipcMain.handle('hermes:readFileDataUrlForAttach', async (_event, filePath) => {
   }
 })
 
-ipcMain.handle('hermes:readFileText', async (_event, filePath) => {
-  try {
-    const { resolvedPath, stat } = await resolveReadableFileForIpc(resolveIpcFileReadPath(filePath), {
-      maxBytes: TEXT_PREVIEW_SOURCE_MAX_BYTES,
-      purpose: 'Text preview'
-    })
-
-    const ext = path.extname(resolvedPath).toLowerCase()
-    const handle = await fs.promises.open(resolvedPath, 'r')
-    const bytesToRead = Math.min(stat.size, TEXT_PREVIEW_MAX_BYTES)
-
-    try {
-      const buffer = Buffer.alloc(bytesToRead)
-      const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0)
-
-      return {
-        binary: looksBinary(buffer.subarray(0, Math.min(bytesRead, 4096))),
-        byteSize: stat.size,
-        language: PREVIEW_LANGUAGE_BY_EXT[ext] || 'text',
-        mimeType: mimeTypeForPath(resolvedPath),
-        path: resolvedPath,
-        text: buffer.subarray(0, bytesRead).toString('utf8'),
-        truncated: stat.size > TEXT_PREVIEW_MAX_BYTES
-      }
-    } finally {
-      await handle.close()
-    }
-  } catch (error) {
-    // A preview probing a file that is gone (deleted, moved, or cleared from
-    // /tmp since the tab/transcript reference was written) is an expected
-    // outcome. Return a structured error instead of rejecting — Electron logs
-    // every rejected handler with a stack trace even though the renderer shows
-    // "preview unavailable" either way.
-    if (isMissingFileError(error)) {
-      return missingFileResult(filePath, error)
-    }
-
-    throw error
-  }
-})
-
-// Runtime desktop plugins load their FULL source through this door.
-// `hermes:readFileText` is the *preview* read and silently truncates at
-// TEXT_PREVIEW_MAX_BYTES (512 KiB) — for a plugin that means evaluating half a
-// file. Dedicated generous cap, full read, and a hard EFBIG (via maxBytes)
-// instead of truncation when the source exceeds it.
-const PLUGIN_SOURCE_MAX_BYTES = 16 * 1024 * 1024
-
-ipcMain.handle('hermes:readPluginSource', async (_event: unknown, filePath: unknown) => {
-  const { resolvedPath, stat } = await resolveReadableFileForIpc(filePath, {
-    maxBytes: PLUGIN_SOURCE_MAX_BYTES,
-    purpose: 'Plugin source'
-  })
-
-  return {
-    byteSize: stat.size,
-    path: resolvedPath,
-    text: await fs.promises.readFile(resolvedPath, 'utf8'),
-    truncated: false
-  }
-})
+// The preview read (capped, truncated, classified) and the plugin-source read
+// (the whole file or a hard EFBIG): text-preview-ipc.ts.
+registerTextPreviewIpc(ipcMain, { mimeTypeForPath })
 
 ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
   const properties = selectPathsDialogProperties(options || {})
@@ -15947,89 +15858,131 @@ ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
 registerClipboardTextIpc(ipcMain, clipboard)
 
 // ─── ToolHost (fork: `python -m toolhost` device-side tool runner) ─────────
-// Electron owns this child's lifecycle outright (no launchd/service unit): the
-// child dials the gateway's local-run plugin over WS itself; the app only
-// spawns, restarts with backoff, and stops it on quit. Config lives in the
-// machine ui-preferences store; the LOCALRUN_* contract rides process.env,
-// which the supervisor merges into the child verbatim. LOCALRUN_DEVICE_ID is
-// deliberately unset — the toolhost persists its own id.
-const toolhostPreferencesFile = uiPreferencesPath(uiPreferencesRoot(HERMES_HOME))
-
-function toolhostConfig(): ToolhostConfig {
+// The supervisor, the two probes and the settings IPC are dependency-injected in
+// toolhost-boot.ts; main supplies the machine facts and owns the lifecycle calls
+// (the boot toggle below, the quit teardown in `backendShutdown`).
+// Active backend connection for the ToolHost child: the primary registry
+// connection, whatever its auth mode (local or remote). It feeds the
+// per-spawn dial-URL auto-population below, the OAuth ticket mint and the
+// session-header bridge.
+const toolhostBackendConnection = async () => {
   try {
-    return readToolhostConfig(toolhostPreferencesFile)
-  } catch (error) {
-    rememberLog(`[toolhost] preferences read failed: ${error instanceof Error ? error.message : String(error)}`)
+    const registry = readDesktopConnectionsRegistry()
+    const connectionId = String(registry.primary ?? '').trim()
 
-    return { enabled: false, token: '', wsUrl: '' }
+    if (!connectionId) {
+      return null
+    }
+
+    const connection = await ensureRegistryBackend(connectionId, null)
+
+    if (!connection || !connection.baseUrl) {
+      return null
+    }
+
+    return connection
+  } catch (error) {
+    rememberLog(`[toolhost] backend connection resolve failed; dialing unsigned: ${error instanceof Error ? error.message : String(error)}`)
+
+    return null
   }
 }
 
-/** Re-publish the store's values onto process.env for the next spawn. */
-function applyToolhostEnv(): ToolhostConfig {
-  const config = toolhostConfig()
-
-  process.env.LOCALRUN_WS_URL = config.wsUrl
-  process.env.LOCALRUN_TOKEN = config.token
-  process.env.LOCALRUN_DEVICE_NAME = os.hostname()
-
-  return config
-}
-
-/** Same source roots as the backend ladder's dev rungs, in precedence order. */
-function toolhostSourceRoots(): string[] {
-  return [
-    process.env.HERMES_DESKTOP_HERMES_ROOT && path.resolve(process.env.HERMES_DESKTOP_HERMES_ROOT),
-    !IS_PACKAGED && isHermesSourceRoot(SOURCE_REPO_ROOT) ? SOURCE_REPO_ROOT : null,
-    isHermesSourceRoot(ACTIVE_HERMES_ROOT) ? ACTIVE_HERMES_ROOT : null
-  ].filter((root): root is string => Boolean(root))
-}
-
-const toolhostResolveRuntime = () => resolveToolhostRuntime({ env: process.env, sourceRoots: toolhostSourceRoots })
-
-const toolhostSupervisor = createToolhostSupervisor({
+const toolhost = createToolhostBoot({
+  activeHermesRoot: ACTIVE_HERMES_ROOT,
+  crypto: {
+    encrypt: plain => safeStorage.encryptString(plain).toString('base64'),
+    decrypt: sealed => safeStorage.decryptString(Buffer.from(sealed, 'base64'))
+  },
   env: process.env,
+  hermesHome: HERMES_HOME,
+  ipcMain,
+  isPackaged: IS_PACKAGED,
+  isSourceRoot: isHermesSourceRoot,
   log: rememberLog,
-  resolveRuntime: toolhostResolveRuntime,
-  spawn
-})
+  sourceRepoRoot: SOURCE_REPO_ROOT,
+  // Auto-populated dial URL + remote-OAuth single sign-in: with no persisted
+  // dial URL, the child dials the local-run plugin endpoint of the app's
+  // ACTIVE backend (local or remote), so the ToolHost follows the gateway the
+  // user is chatting through instead of the package's localhost default.
+  // When the dialed URL points at an OAuth remote, mint that connection's
+  // single-use WS ticket through the app's sign-in and ride it on the URL —
+  // the child needs no credential of its own. The proxy in front of the
+  // gateway challenges every WS upgrade, so the child also dials with the
+  // same session headers the app rides on its own gateway socket. A refused
+  // handshake exits the child (75), the supervisor respawns, and this
+  // callback re-derives and re-mints per spawn.
+  decorateWsUrl: async (wsUrl) => {
+    const connection = await toolhostBackendConnection()
+    const dialed = String(wsUrl || '').trim() || (connection ? buildLocalRunWsUrl(connection.baseUrl) : '')
 
-// P4: the browser-dependency probe (checks/installs Chromium via pm in the
-// toolhost's own runtime). The vault-prompt queue rides the renderer's plugin
-// REST door (src/store/toolhost.ts); main only answers which device id this
-// machine's toolhost persists.
-const toolhostBrowserDeps = createBrowserDepsManager({
-  env: process.env,
-  log: rememberLog,
-  resolveRuntime: toolhostResolveRuntime,
-  spawn
-})
+    if (!dialed) {
+      return dialed
+    }
 
-// P5: the Computer-Use probe (checks/installs cua-driver via pm in the
-// toolhost's own runtime; macOS TCC grants ride `cua-driver permissions grant`).
-const toolhostComputerUse = createComputerUseManager({
-  env: process.env,
-  log: rememberLog,
-  resolveRuntime: toolhostResolveRuntime,
-  spawn
-})
+    if (!connection || connection.authMode !== 'oauth' || !remoteRequestMatchesBaseUrl(dialed, connection.baseUrl)) {
+      return dialed
+    }
 
-registerToolhostIpc({
-  afterConfigSaved: async () => {
-    applyToolhostEnv()
+    try {
+      const ticket = await mintGatewayWsTicket(connection.baseUrl, connection.headers ?? {})
 
-    // A URL/token change must reach a live child: it read its env at spawn.
-    if (toolhostSupervisor.getStatus().pid !== null) {
-      await toolhostSupervisor.stop()
-      await toolhostSupervisor.start()
+      return `${dialed}${dialed.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(ticket)}`
+    } catch (error) {
+      rememberLog(`[toolhost] remote WS ticket mint failed; dialing without it: ${error instanceof Error ? error.message : String(error)}`)
+
+      return dialed
     }
   },
-  browserDeps: toolhostBrowserDeps,
-  computerUse: toolhostComputerUse,
-  deviceDir: path.join(HERMES_HOME, 'local-run'),
-  ipcMain,
-  preferencesFile: toolhostPreferencesFile,
-  supervisor: toolhostSupervisor
+  // The child's handshake must carry what Chromium's own gateway socket
+  // carries: the connection's stored headers PLUS the live session cookies
+  // (Chromium adds those internally — the python child gets no cookie jar).
+  // The reverse proxy in front of a remote gateway gates every WS upgrade on
+  // the dashboard session, so without the Cookie header the upgrade dies at
+  // the proxy (403) and the poll fallback dies at the gateway (401).
+  wsHeaders: async () => {
+    const connection = await toolhostBackendConnection()
+
+    if (!connection) {
+      return {}
+    }
+
+    const headers: Record<string, string> = { ...(connection.headers ?? {}) }
+
+    try {
+      // Same credential bag the ticket mint rides: the native-flow bearer is
+      // the session (native-oauth-tokens, never a partition jar cookie — the
+      // cookieless flow keeps no jar), refreshed on demand like every other
+      // remote REST call does.
+      const bearer = await ensureNativeAccessToken(connection.baseUrl)
+
+      if (bearer) {
+        headers.Authorization = sanitizeRemoteHeaderValue(`Bearer ${bearer}`)
+      }
+
+      // Configured per-connection/proxy headers ride too (same resolution
+      // headersForRemoteRequest gives the app's own remote requests).
+      for (const [name, value] of Object.entries(headersForRemoteRequest(connection.baseUrl))) {
+        if (headers[name] === undefined) {
+          headers[name] = sanitizeRemoteHeaderValue(String(value))
+        }
+      }
+
+      const partition = resolveOauthPartitionForUrl(connection.baseUrl)
+      const mirrored = remoteSessionCookies.cookieHeaderFor(partition, connection.baseUrl)
+
+      if (mirrored && headers.Cookie === undefined) {
+        headers.Cookie = sanitizeRemoteHeaderValue(mirrored)
+      }
+
+      rememberLog(`[toolhost] dial headers: names=[${Object.keys(headers).join(',')}]`)
+    } catch (error) {
+      rememberLog(`[toolhost] dial header build failed; spawning bare: ${error instanceof Error ? error.message : String(error)}`)
+    }
+
+    return headers
+  },
+  spawn
 })
 
 // Save dialogs: the path picker (profile export) and /save's main-process write (save-text-file.ts).
@@ -17476,14 +17429,8 @@ app.whenReady().then(async () => {
   keepAwake.restore()
   void minimizeToTray.start()
   // ToolHost: honor the persisted toggle without blocking boot. The LOCALRUN_*
-  // env is published unconditionally — a toggle-on later must not spawn a
-  // child that missed the persisted URL/token. A machine without a python
-  // simply settles at 'unconfigured'; the settings panel offers the lever.
-  applyToolhostEnv()
-
-  if (toolhostConfig().enabled) {
-    void toolhostSupervisor.setEnabled(true)
-  }
+  // env is published either way — see toolhost-boot.ts.
+  toolhost.startIfPersistedEnabled()
 
   mainProcessLagWatchdog.start()
   f12Blocked = readPersistedDisableF12()

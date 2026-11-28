@@ -21,6 +21,7 @@ import {
   authModeFromStatus,
   buildGatewayWsUrl,
   buildGatewayWsUrlWithTicket,
+  buildLocalRunWsUrl,
   connectionScopeKey,
   cookiesHaveLiveSession,
   cookiesHaveSession,
@@ -1204,6 +1205,20 @@ test('buildGatewayWsUrl honors a path prefix', () => {
 
 test('buildGatewayWsUrl url-encodes the token', () => {
   assert.equal(buildGatewayWsUrl('https://host', 'a/b c+d'), 'wss://host/api/ws?token=a%2Fb%20c%2Bd')
+})
+
+// --- buildLocalRunWsUrl (auto-populated ToolHost dial URL) ---
+
+test('buildLocalRunWsUrl points at the plugin endpoint over wss', () => {
+  assert.equal(buildLocalRunWsUrl('https://hg.example.com'), 'wss://hg.example.com/api/plugins/local-run/ws')
+})
+
+test('buildLocalRunWsUrl uses ws for http and keeps the port', () => {
+  assert.equal(buildLocalRunWsUrl('http://127.0.0.1:8977/'), 'ws://127.0.0.1:8977/api/plugins/local-run/ws')
+})
+
+test('buildLocalRunWsUrl honors a path prefix', () => {
+  assert.equal(buildLocalRunWsUrl('https://host/hermes'), 'wss://host/hermes/api/plugins/local-run/ws')
 })
 
 // --- buildGatewayWsUrlWithTicket (oauth) ---

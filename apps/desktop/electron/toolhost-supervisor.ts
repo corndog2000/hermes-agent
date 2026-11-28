@@ -33,8 +33,15 @@ export interface ToolhostSupervisorDeps {
   resolveRuntime: () => Promise<ToolhostRuntime | null>
   spawn: (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess
   log: (message: string) => void
-  /** process.env plus the LOCALRUN_* values; they ride to the child verbatim. */
+  /** process.env; they ride to the child verbatim. */
   env: NodeJS.ProcessEnv
+  /** LOCALRUN_* bridge values, evaluated per spawn and merged over `env`. The
+   *  token stays scoped to the ToolHost child instead of being published onto
+   *  process.env, where every other child of the app (interactive shells the
+   *  agent drives, helper spawns) would inherit it. Async-capable: a remote
+   *  OAuth connection mints a single-use WS ticket per spawn, so the URL must
+   *  be resolvable right at spawn time. */
+  toolhostEnv?: () => Record<string, string> | Promise<Record<string, string>>
   platform?: NodeJS.Platform
   /** POSIX group signal (real: process.kill(-pgid)); injectable for tests. */
   killGroup?: (pgid: number, signal: NodeJS.Signals) => void
@@ -237,12 +244,13 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
       const next = deps.spawn(
         runtime.command,
         runtime.args,
-        // deps.env already carries the LOCALRUN_* values main merged onto
-        // process.env; the runtime's PYTHONPATH wins over an ambient one.
+        // LOCALRUN_* values ride through toolhostEnv (scoped to this child, read
+        // fresh so a Settings-panel save applies on the next retry); the
+        // runtime's PYTHONPATH wins over an ambient one.
         hiddenWindowsChildOptions(
           {
             detached: platform !== 'win32',
-            env: { ...deps.env, ...runtime.env },
+            env: { ...deps.env, ...(await (deps.toolhostEnv?.() ?? {})), ...runtime.env },
             stdio: ['ignore', 'pipe', 'pipe']
           },
           platform === 'win32'

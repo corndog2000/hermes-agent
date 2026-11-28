@@ -239,3 +239,17 @@ def test_no_fallback_config_returns_error(plugin_modules, monkeypatch):
     plugin_modules.register(ctx)
     raw = ctx.tools["terminal"]["handler"]({"command": "x"}, session_id="nope")
     assert "no online local device" in json.loads(raw)["error"]
+
+
+def test_claimed_offline_device_errors_never_gateway(gateway):
+    """A claimed session whose device is offline must fail loudly, not run the
+    gateway built-in silently (paste-7 class bug: model believed the laptop ran)."""
+    ctx, host = gateway["ctx"], gateway["host"]
+    host.claim("s1", "dev-9")
+    try:
+        raw = ctx.tools["terminal"]["handler"]({"command": "ls"}, task_id="t1", session_id="s1")
+        assert "dev-9" in json.loads(raw)["error"]
+        assert "offline" in json.loads(raw)["error"]
+        assert gateway["calls"] == []  # the captured built-in was NOT invoked
+    finally:
+        host.claim("s1", None)

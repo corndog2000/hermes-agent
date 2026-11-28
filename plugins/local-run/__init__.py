@@ -200,6 +200,16 @@ def _route(ctx, host, bus_module, tool_name: str, args: Any, kw: dict, original:
     default_device = str(host.config("default_device", "") or "")
     device = host.route_device(session_key, default_device=default_device)
     if device is None:
+        # A session explicitly claimed to a device must NEVER silently run on the
+        # gateway: the user asked for their machine and got the server (the model
+        # cannot tell a container screenshot from a laptop one). Only unclaimed
+        # sessions honor fallback_to_gateway (channels and headless clients).
+        claimed = host.claim_for(str(session_key or ""))
+        if claimed:
+            return tool_error(
+                f"local-run: this session is claimed to device {claimed} but that device is offline. "
+                "Start Hermes Desktop (ToolHost) on that machine; the tool did NOT run anywhere."
+            )
         if not host.config("fallback_to_gateway", True):
             return tool_error("local-run: no online local device and fallback_to_gateway is off")
         result = original(args, **kw)

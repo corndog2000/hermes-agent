@@ -123,6 +123,62 @@ describe('toolhost supervisor', () => {
     expect(h.supervisor.getStatus()).toMatchObject({ state: 'running' })
   })
 
+  it('merges toolhostEnv over process.env at spawn and re-reads it on every retry', async () => {
+    let token = 'tok-1'
+    const h = harness({
+      env: { LOCALRUN_TOKEN: 'ambient-junk', SOME_OTHER_VAR: 'kept' },
+      toolhostEnv: () => ({ LOCALRUN_TOKEN: token, LOCALRUN_WS_URL: 'wss://gw/ws' })
+    })
+
+    await h.supervisor.setEnabled(true)
+    await h.supervisor.start()
+
+    const first = h.spawn.mock.calls[0][2] as SpawnOptions
+
+    expect((first.env as Record<string, string>).LOCALRUN_TOKEN).toBe('tok-1')
+    expect((first.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws')
+    expect((first.env as Record<string, string>).SOME_OTHER_VAR).toBe('kept')
+    expect((first.env as Record<string, string>).PYTHONPATH).toBe(RUNTIME.env.PYTHONPATH)
+
+    // A Settings-panel save between attempts must land on the next spawn.
+    token = 'tok-2'
+    h.children[0].exit(1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+
+    const second = h.spawn.mock.calls[1][2] as SpawnOptions
+
+    expect((second.env as Record<string, string>).LOCALRUN_TOKEN).toBe('tok-2')
+  })
+
+  it('awaits an async toolhostEnv provider per spawn — the remote ticket re-mints after an auth-refusal respawn', async () => {
+    let tickets = 0
+    const h = harness({
+      toolhostEnv: async () => {
+        await Promise.resolve()
+
+        return { LOCALRUN_WS_URL: `wss://gw/ws?ticket=t${(tickets += 1)}` }
+      }
+    })
+
+    await h.supervisor.setEnabled(true)
+
+    const first = h.spawn.mock.calls[0][2] as SpawnOptions
+
+    expect((first.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws?ticket=t1')
+
+    // The child's exit 75 (AUTH_EXIT_CODE) is an unexpected exit: respawn, and
+    // the fresh spawn must evaluate the async provider again — the spent
+    // ticket never rides twice.
+    h.children[0].exit(75)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(h.spawn).toHaveBeenCalledTimes(2)
+
+    const second = h.spawn.mock.calls[1][2] as SpawnOptions
+
+    expect((second.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws?ticket=t2')
+  })
+
   it('restarts an unexpectedly exited child with 1s→2s→4s… backoff capped at 60s', async () => {
     const h = harness()
 

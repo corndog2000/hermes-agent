@@ -26,6 +26,7 @@ import {
   setToolhostEnabled
 } from '@/store/toolhost'
 
+import type { ComputerUseCheck, ComputerUseEvent, ComputerUseReport } from '../../../electron/toolhost-computer-use'
 import type { ToolhostStatus } from '../../../electron/toolhost-supervisor'
 
 import { ToggleRow } from './primitives'
@@ -348,15 +349,9 @@ function ComputerUseSection() {
     )
   }
 
-  const waylandWarn = report.warnings.includes('wayland_x11_recommended')
-  // cua-driver's doctor JSON uses ok/fail/skip (permissions._doctor passes it
-  // through verbatim); anything not ok/skip is a problem row the operator should see.
-  const failedChecks = report.checks.filter(row => row.status !== 'ok' && row.status !== 'skip')
-  const needsGrants = report.can_grant && report.accessibility !== true
-  const needsInstall = !report.installed
-  const lowDisk = report.free_bytes !== null && report.free_bytes < report.estimated_bytes
+  const gates = computerUseGates(report)
 
-  if (report.ready === true && !waylandWarn) {
+  if (report.ready === true && !gates.waylandWarn) {
     return (
       <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
         {c.toolhostCuReady}
@@ -370,58 +365,10 @@ function ComputerUseSection() {
       {!report.platform_supported && (
         <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuNotSupported}</div>
       )}
-      {needsInstall && (
+      {gates.needsInstall && <ComputerUseInstall busy={busy} gates={gates} liveEvent={liveEvent} onRun={run} report={report} />}
+      {!gates.needsInstall && report.ready !== true && (
         <>
-          <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuDesc}</div>
-          {report.missing.length > 0 && (
-            <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-              {c.toolhostCuMissingDriver(report.missing.join(', '))}
-            </div>
-          )}
-          {report.free_bytes !== null && (
-            <div className={`text-[length:var(--conversation-caption-font-size)] ${lowDisk ? 'text-(--ui-warning)' : 'text-(--ui-text-tertiary)'}`}>
-              {c.toolhostCuDisk(megabytes(report.estimated_bytes), megabytes(report.free_bytes))}
-            </div>
-          )}
-          {busy === 'install' && liveEvent?.kind === 'progress' && (
-            <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-              {c.toolhostCuProgress(liveEvent.package, liveEvent.stage, liveEvent.total > 0 ? Math.min(100, Math.round((liveEvent.done / liveEvent.total) * 100)) : 0)}
-            </div>
-          )}
-          <Button disabled={busy !== null} onClick={() => void run('install')} size="sm" variant="outline">
-            {busy === 'install' ? c.toolhostCuInstalling : c.toolhostCuInstallDriver}
-          </Button>
-        </>
-      )}
-      {!needsInstall && report.ready !== true && (
-        <>
-          {needsGrants && (
-            <div className="grid gap-1.5">
-              <div className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">{c.toolhostCuGrantTitle}</div>
-              <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantDesc}</div>
-              {busy === 'grant' && (
-                <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantRunning}</div>
-              )}
-              {grantLines.length > 0 && (
-                <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-                  {grantLines.join('\n')}
-                </pre>
-              )}
-              <Button disabled={busy !== null} onClick={() => void run('grant')} size="sm" variant="outline">
-                {busy === 'grant' ? c.toolhostCuGrantRunning : c.toolhostCuGrantButton}
-              </Button>
-            </div>
-          )}
-          {failedChecks.length > 0 && (
-            <div className="grid gap-0.5">
-              <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuHealthFailed}</div>
-              {failedChecks.map(row => (
-                <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)" key={row.label}>
-                  {row.label}: {row.message}
-                </div>
-              ))}
-            </div>
-          )}
+          <ComputerUseGrants busy={busy} gates={gates} grantLines={grantLines} onRun={run} />
           <div>
             <Button disabled={busy !== null} onClick={() => void checkComputerUse().catch(() => undefined)} size="sm" variant="outline">
               {c.toolhostCuRecheck}
@@ -429,11 +376,126 @@ function ComputerUseSection() {
           </div>
         </>
       )}
-      {waylandWarn && (
+      {gates.waylandWarn && (
         <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuWayland}</div>
       )}
       {report.ready === true && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuReady}</div>}
       {error && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error}</div>}
     </div>
+  )
+}
+
+/** What the probe still wants, derived once from the doctor report so the
+ *  section and its blocks read the same gates. */
+interface ComputerUseGates {
+  /** cua-driver's doctor JSON uses ok/fail/skip (permissions._doctor passes it
+   *  through verbatim); anything not ok/skip is a problem row the operator should see. */
+  failedChecks: ComputerUseCheck[]
+  lowDisk: boolean
+  needsGrants: boolean
+  needsInstall: boolean
+  waylandWarn: boolean
+}
+
+function computerUseGates(report: ComputerUseReport): ComputerUseGates {
+  return {
+    failedChecks: report.checks.filter(row => row.status !== 'ok' && row.status !== 'skip'),
+    lowDisk: report.free_bytes !== null && report.free_bytes < report.estimated_bytes,
+    needsGrants: report.can_grant && report.accessibility !== true,
+    needsInstall: !report.installed,
+    waylandWarn: report.warnings.includes('wayland_x11_recommended')
+  }
+}
+
+/** The install gate: what is missing, the download's cost against free space,
+ *  and the live pm progress while the ensure runs. */
+function ComputerUseInstall({
+  busy,
+  gates,
+  liveEvent,
+  onRun,
+  report
+}: {
+  busy: 'grant' | 'install' | null
+  gates: ComputerUseGates
+  liveEvent: ComputerUseEvent | null
+  onRun: (op: 'grant' | 'install') => void
+  report: ComputerUseReport
+}) {
+  const { t } = useI18n()
+  const c = t.settings.config
+  const progress = busy === 'install' && liveEvent?.kind === 'progress' ? liveEvent : null
+
+  return (
+    <>
+      <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuDesc}</div>
+      {report.missing.length > 0 && (
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+          {c.toolhostCuMissingDriver(report.missing.join(', '))}
+        </div>
+      )}
+      {report.free_bytes !== null && (
+        <div className={`text-[length:var(--conversation-caption-font-size)] ${gates.lowDisk ? 'text-(--ui-warning)' : 'text-(--ui-text-tertiary)'}`}>
+          {c.toolhostCuDisk(megabytes(report.estimated_bytes), megabytes(report.free_bytes))}
+        </div>
+      )}
+      {progress && (
+        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+          {c.toolhostCuProgress(progress.package, progress.stage, progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0)}
+        </div>
+      )}
+      <Button disabled={busy !== null} onClick={() => void onRun('install')} size="sm" variant="outline">
+        {busy === 'install' ? c.toolhostCuInstalling : c.toolhostCuInstallDriver}
+      </Button>
+    </>
+  )
+}
+
+/** The two things that keep a present driver from driving: the TCC grants the
+ *  driver raises the system dialog for, and the doctor rows still failing. */
+function ComputerUseGrants({
+  busy,
+  gates,
+  grantLines,
+  onRun
+}: {
+  busy: 'grant' | 'install' | null
+  gates: ComputerUseGates
+  grantLines: string[]
+  onRun: (op: 'grant' | 'install') => void
+}) {
+  const { t } = useI18n()
+  const c = t.settings.config
+
+  return (
+    <>
+      {gates.needsGrants && (
+        <div className="grid gap-1.5">
+          <div className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">{c.toolhostCuGrantTitle}</div>
+          <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantDesc}</div>
+          {busy === 'grant' && (
+            <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantRunning}</div>
+          )}
+          {grantLines.length > 0 && (
+            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+              {grantLines.join('\n')}
+            </pre>
+          )}
+          <Button disabled={busy !== null} onClick={() => void onRun('grant')} size="sm" variant="outline">
+            {busy === 'grant' ? c.toolhostCuGrantRunning : c.toolhostCuGrantButton}
+          </Button>
+        </div>
+      )}
+      {gates.failedChecks.length > 0 && (
+        <div className="grid gap-0.5">
+          <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuHealthFailed}</div>
+          {gates.failedChecks.map(row => (
+            <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)" key={row.label}>
+              {row.label}: {row.message}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
   )
 }

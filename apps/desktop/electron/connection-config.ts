@@ -106,6 +106,18 @@ function buildGatewayWsUrlWithTicket(baseUrl, ticket) {
   return `${wsScheme}://${parsed.host}${prefix}/api/ws?ticket=${encodeURIComponent(ticket)}`
 }
 
+/** ToolHost child dial URL (fork): the local-run plugin's WS endpoint on this
+ *  base, path prefix preserved. Used when the machine store holds no persisted
+ *  dial URL, so the ToolHost follows the app's active backend instead of the
+ *  package default. */
+function buildLocalRunWsUrl(baseUrl) {
+  const parsed = new URL(String(baseUrl || ''))
+  const wsScheme = parsed.protocol === 'https:' ? 'wss' : 'ws'
+  const prefix = parsed.pathname.replace(/\/+$/, '')
+
+  return `${wsScheme}://${parsed.host}${prefix}/api/plugins/local-run/ws`
+}
+
 /** True only when a gateway explicitly rejected the current OAuth session. */
 function isGatewayAuthRejection(error) {
   if (error && typeof error === 'object' && (error as any).needsOauthLogin === true) {
@@ -1267,6 +1279,7 @@ export {
   authModeFromStatus,
   buildGatewayWsUrl,
   buildGatewayWsUrlWithTicket,
+  buildLocalRunWsUrl,
   connectionScopeKey,
   cookiesHaveLiveSession,
   cookiesHaveSession,
