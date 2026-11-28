@@ -1,0 +1,8 @@
+{
+  "name": "local-run",
+  "label": "Local Run",
+  "description": "Executes agent tools on a paired local device (ToolHost) instead of the gateway machine. Backend-only: the dashboard surface lives in Desktop Settings > Tools.",
+  "version": "2.0.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}
