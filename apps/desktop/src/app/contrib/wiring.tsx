@@ -90,6 +90,7 @@ import {
   setBusy,
   setMessages
 } from '@/store/session'
+import type { TileDock } from '@/store/session-states'
 import { reportPendingUpdateRun } from '@/store/shared-metrics'
 import { $archivedSessions } from '@/store/sidebar-archive'
 import { $titlebarAppActionsSide, titlebarAppActionsClusterCounts } from '@/store/titlebar-app-actions'
@@ -171,6 +172,7 @@ import {
 } from './hooks/use-background-sync'
 import { useDesktopIntegrations } from './hooks/use-desktop-integrations'
 import { useDesktopMetrics } from './hooks/use-desktop-metrics'
+import { useLocalRunSessionClaim } from './hooks/use-local-run-claim'
 import { usePetBridge } from './hooks/use-pet-bridge'
 import { PreviewSigninsBoot } from './hooks/use-preview-signins-boot'
 import { useQuickEntryBridge } from './hooks/use-quick-entry-bridge'
@@ -303,6 +305,39 @@ function useRecoveryRequestToasts(): void {
       navigate(CRON_ROUTE)
     }
   }, [cronReviewRequest, navigate])
+}
+
+/** The workspace-zone new-session create path (`useSessionActions`'s tile opener). */
+type OpenSessionTile = (
+  dir: TileDock,
+  options?: { anchor?: string; before?: null | string; cwd?: null | string; listed?: boolean }
+) => unknown
+
+// "New project" DRAG completion: the dialog created a project that was
+// dropped onto a chat zone (tab-strip slot / pane edge / pane center). Open
+// its fresh session draft exactly there — the same `openNewSessionTile`
+// create path the new-session drags use — so the project starts, and stays,
+// where it was dropped. Consume-once: drop the request after handling.
+function useNewProjectDropSession(openNewSessionTile: OpenSessionTile): void {
+  const newProjectSessionRequest = useStore($newProjectSessionRequest)
+
+  useEffect(() => {
+    if (!newProjectSessionRequest) {
+      return
+    }
+
+    const { path, placement } = newProjectSessionRequest
+
+    $newProjectSessionRequest.set(null)
+    void openNewSessionTile(placement.dir, {
+      anchor: placement.anchor,
+      before: placement.before,
+      cwd: path,
+      // Same draft-tab contract as onNewSessionSplit: a center/strip drop is
+      // an unlisted draft tab until its first turn; an edge split lists.
+      listed: placement.dir === 'center' ? false : undefined
+    })
+  }, [newProjectSessionRequest, openNewSessionTile])
 }
 
 // Where the fixed titlebar clusters sit (the same vars AppShell sets). Browser
@@ -663,30 +698,9 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   useFirstRunOnboarding(requestGateway, adoptSessionRoute, gatewayState === 'open')
 
-  // "New project" DRAG completion: the dialog created a project that was
-  // dropped onto a chat zone (tab-strip slot / pane edge / pane center). Open
-  // its fresh session draft exactly there — the same `openNewSessionTile`
-  // create path the new-session drags use — so the project starts, and stays,
-  // where it was dropped. Consume-once: drop the request after handling.
-  const newProjectSessionRequest = useStore($newProjectSessionRequest)
-
-  useEffect(() => {
-    if (!newProjectSessionRequest) {
-      return
-    }
-
-    const { path, placement } = newProjectSessionRequest
-
-    $newProjectSessionRequest.set(null)
-    void openNewSessionTile(placement.dir, {
-      anchor: placement.anchor,
-      before: placement.before,
-      cwd: path,
-      // Same draft-tab contract as onNewSessionSplit: a center/strip drop is
-      // an unlisted draft tab until its first turn; an edge split lists.
-      listed: placement.dir === 'center' ? false : undefined
-    })
-  }, [newProjectSessionRequest, openNewSessionTile])
+  // "New project" DRAG completion: open the dropped project's fresh draft in
+  // the zone it was dropped on (useNewProjectDropSession).
+  useNewProjectDropSession(openNewSessionTile)
 
   const composer = useComposerActions({ activeSessionId, currentCwd, requestGateway })
 
@@ -917,6 +931,13 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     gatewayOpen: gatewayState === 'open',
     pathname: location.pathname,
     profile: activeGatewayProfile
+  })
+
+  // Focus-claims the active chat session to this machine's local-run device
+  // (local-run plugin api: explicit claim → last-used → default → gateway).
+  useLocalRunSessionClaim({
+    enabled: gatewayState === 'open' && !isAuxiliaryWindow(),
+    sessionKey: selectedStoredSessionId
   })
 
   const activeIsMessaging =
