@@ -18,6 +18,7 @@ import sys
 from typing import Any, Callable, Optional
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus
 
 from ._codec import (
     MAX_FRAME_BYTES, FrameError, build_chunk, build_hello, decode_frame,
@@ -38,6 +39,17 @@ HELLO_OK_TIMEOUT_SECONDS = 10.0
 # is a black hole (half-open TCP), so drop it and reconnect.
 INBOUND_DEAD_SECONDS = 60.0
 MAX_SENDERS = 4
+# Handshake refusals the retry loop can never fix: the bearer/token or the
+# single-use remote ticket this process was spawned with is spent or wrong.
+# The child exits with EX_TEMPFAIL so the Desktop supervisor respawns it —
+# the fresh spawn re-evaluates the bridge env (a remote OAuth gateway mints a
+# fresh ticket per spawn).
+AUTH_REFUSAL_STATUSES = frozenset({401, 403})
+AUTH_EXIT_CODE = 75
+
+
+class AuthRejected(RuntimeError):
+    """The gateway refused the handshake on authentication grounds."""
 
 
 def next_backoff(attempt: int, rng: Callable[[], float] = random.random) -> float:
@@ -53,7 +65,7 @@ def runtime_version() -> str:
         from hermes_cli.version_info import get_version_info
         return get_version_info().display_version
     except Exception as exc:
-        logger.debug("runtime version unavailable: %s", exc)
+        logger.debug("runtime version unavailable: %s", exc, exc_info=True)
         return "unknown"
 
 
@@ -140,16 +152,31 @@ class ToolhostClient:
     async def _run(self) -> None:
         self._wake = asyncio.Event()
         attempt = 0
+        # A ?ticket= URL carries single-use gateway auth minted for THIS spawn: the
+        # first dial consumes it, so every later in-process retry would present a
+        # spent ticket and draw a 403 (the gateway's ticket middleware, which the
+        # reverse proxy relabels with its own Server header). Fail to the supervisor
+        # instead — exit 75 makes it mint a fresh ticket and respawn. Unticketed
+        # dials (direct/LAN URLs) keep the backoff loop: nothing to re-mint.
+        ticketed = "ticket=" in self.config.ws_url
         while not self._stopping:
             try:
                 await self._session()
                 attempt = 0
+                if ticketed and not self._stopping:
+                    raise AuthRejected("ticketed session ended; the ticket is spent — "
+                                       "respawn needs a freshly minted one")
             except asyncio.CancelledError:
+                raise
+            except AuthRejected:
                 raise
             except Exception as exc:
                 if self._stopping:
                     break
-                logger.warning("connection ended: %s: %s", type(exc).__name__, exc)
+                logger.warning("connection ended: %s: %s", type(exc).__name__, exc, exc_info=True)
+                if ticketed:
+                    raise AuthRejected(f"ticketed connection failed ({type(exc).__name__}); "
+                                       "the ticket is spent — respawn needs a fresh one") from exc
             if self._stopping:
                 break
             delay = next_backoff(attempt)
@@ -158,7 +185,7 @@ class ToolhostClient:
             try:
                 # stop() sets _wake; a timeout just means "retry now".
                 await asyncio.wait_for(self._wake.wait(), timeout=delay)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
             except asyncio.CancelledError:
                 raise
@@ -167,17 +194,43 @@ class ToolhostClient:
         logger.info("stopped")
 
     async def _session(self) -> None:
-        headers = [("Authorization", f"Bearer {self.config.token}")]
+        headers = list((self.config.ws_headers or {}).items())
+        if not any(str(name).lower() == "authorization" for name, _ in headers):
+            headers.append(("Authorization", f"Bearer {self.config.token}"))
+        elif self.config.token:
+            # The remote session's Authorization already rides the proxy/gateway
+            # auth layer; the plugin-layer token keeps its dedicated header slot
+            # (api._authorize prefers x-local-run-token over the bearer).
+            headers.append(("x-local-run-token", self.config.token))
+        if self.config.ws_headers:
+            logger.info("dialing with %d bridge header(s): %s",
+                        len(self.config.ws_headers), ", ".join(sorted(self.config.ws_headers)))
         logger.info("connecting to %s as %s", self.config.ws_url, self.config.device_id)
-        async with connect(
-            self.config.ws_url,
-            additional_headers=headers,
-            open_timeout=HELLO_OK_TIMEOUT_SECONDS,
-            max_size=MAX_FRAME_BYTES,
-            # The gateway owns keepalive (application-level ping frames).
-            ping_interval=None,
-            ping_timeout=None,
-        ) as ws:
+        try:
+            ws_ctx = await connect(
+                self.config.ws_url,
+                additional_headers=headers,
+                open_timeout=HELLO_OK_TIMEOUT_SECONDS,
+                max_size=MAX_FRAME_BYTES,
+                # The gateway owns keepalive (application-level ping frames).
+                ping_interval=None,
+                ping_timeout=None,
+            )
+        except InvalidStatus as exc:
+            status = getattr(exc, "status_code", None) or getattr(
+                getattr(exc, "response", None), "status_code", None)
+            if status in AUTH_REFUSAL_STATUSES:
+                response = getattr(exc, "response", None)
+                headers = getattr(response, "headers", None) or {}
+                origin = headers.get("server") or headers.get("www-authenticate") or "unknown"
+                logger.error("handshake refused by %r (reason: %s)",
+                             origin, getattr(response, "reason_phrase", None))
+                raise AuthRejected(
+                    f"gateway refused the handshake (HTTP {status}); the credential or "
+                    "single-use ticket for this spawn is spent — a respawn needs a fresh one"
+                ) from exc
+            raise
+        async with ws_ctx as ws:
             self._ws = ws
             try:
                 await self._handshake(ws)
@@ -201,7 +254,7 @@ class ToolhostClient:
         logger.info("hello sent (%d live processes); awaiting hello_ok", len(hello["processes"]))
         try:
             raw = await asyncio.wait_for(ws.recv(), timeout=HELLO_OK_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise ConnectionError("hello_ok timed out") from exc
         frame = decode_frame(raw)
         if frame is None or frame.get("t") != "hello_ok":
@@ -212,7 +265,7 @@ class ToolhostClient:
         while not self._stopping:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=INBOUND_DEAD_SECONDS)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 raise ConnectionError(f"no inbound frames for {INBOUND_DEAD_SECONDS:g}s")
             try:
                 frame = decode_frame(raw)
@@ -228,21 +281,31 @@ class ToolhostClient:
         if not frame_from_gateway(kind):
             logger.debug("ignoring device-direction frame %r from peer", kind)
             return
-        if kind == "ping":
-            await ws.send(encode_frame({"t": "pong"}))
-        elif kind == "prompt_answer":
-            self.prompts.answer(frame.get("id") or "", frame.get("value"))
-        elif kind == "call":
-            task = asyncio.create_task(self._run_call(ws, frame))
-            self._call_tasks.add(task)
-            task.add_done_callback(self._call_tasks.discard)
-        elif kind == "cancel":
-            call_id = frame.get("id")
-            if isinstance(call_id, str):
-                self.dispatcher.cancel(call_id)
-                logger.info("cancel %s (stop-relay; running handler is not killed)", call_id)
-        else:
+        handler = self._FRAME_HANDLERS.get(kind)
+        if handler is None:
             logger.debug("ignoring unknown frame type %r", kind)
+            return
+        await handler(self, ws, frame)
+
+    async def _on_ping(self, ws, frame: dict[str, Any]) -> None:
+        await ws.send(encode_frame({"t": "pong"}))
+
+    async def _on_prompt_answer(self, ws, frame: dict[str, Any]) -> None:
+        self.prompts.answer(frame.get("id") or "", frame.get("value"))
+
+    async def _on_call(self, ws, frame: dict[str, Any]) -> None:
+        task = asyncio.create_task(self._run_call(ws, frame))
+        self._call_tasks.add(task)
+        task.add_done_callback(self._call_tasks.discard)
+
+    async def _on_cancel(self, ws, frame: dict[str, Any]) -> None:
+        call_id = frame.get("id")
+        if isinstance(call_id, str):
+            self.dispatcher.cancel(call_id)
+            logger.info("cancel %s (stop-relay; running handler is not killed)", call_id)
+
+    _FRAME_HANDLERS = {"ping": _on_ping, "prompt_answer": _on_prompt_answer,
+                       "call": _on_call, "cancel": _on_cancel}
 
     async def _run_call(self, ws, frame: dict[str, Any]) -> None:
         loop = asyncio.get_running_loop()
@@ -270,7 +333,7 @@ class ToolhostClient:
         try:
             await ws.send(encode_frame(frame))
         except Exception as exc:
-            logger.debug("send failed (%s): %s", frame.get("t"), exc)
+            logger.debug("send failed (%s): %s", frame.get("t"), exc, exc_info=True)
 
     def _send_from_thread(self, frame: dict) -> None:
         """Thread-safe send used by the process-notification relay."""

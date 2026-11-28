@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import threading
 import time
@@ -16,12 +17,18 @@ from pathlib import Path
 
 import pytest
 
+SLOW_STARTED = threading.Event()
+
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "local-run"
 
 
 @pytest.fixture()
 def toolhost(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    # d.run() calls disable_plugin_loading() → HERMES_SAFE_MODE=1 process-wide.
+    # Correct in the device child; here it would disable plugin discovery for
+    # every test file collected after this directory (web/, platforms/…).
+    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
         yield
@@ -55,8 +62,12 @@ def fake_tools(dispatcher):
     _register(registry, "lrtest_echo",
               lambda args, **kw: json.dumps({"text": args.get("text", ""), "kw": {
                   k: kw[k] for k in ("task_id", "session_id", "user_task") if k in kw}}))
-    _register(registry, "lrtest_slow",
-              lambda args, **kw: (time.sleep(2), "done")[1])
+    def _slow(args, **kw):
+        SLOW_STARTED.set()
+        time.sleep(2)  # health: allow HX013 -- the delay IS the behaviour under test: a call long enough to cancel mid-flight
+        return "done"
+
+    _register(registry, "lrtest_slow", _slow)
     _register(registry, "lrtest_chunky",
               lambda args, send_chunk=None, **kw: (
                   send_chunk("c-chunky", "delta-1") if send_chunk else None, "streamed")[1])
@@ -130,6 +141,7 @@ def test_cancel_marks_flag_and_reports_late_outcome(dispatcher, fake_tools):
     d, _ = dispatcher
     done = threading.Event()
     out = {}
+    SLOW_STARTED.clear()
 
     def worker():
         out["result"] = d.run({"id": "slow", "tool": "lrtest_slow", "args": {},
@@ -138,7 +150,7 @@ def test_cancel_marks_flag_and_reports_late_outcome(dispatcher, fake_tools):
 
     thread = threading.Thread(target=worker)
     thread.start()
-    time.sleep(0.2)
+    assert SLOW_STARTED.wait(10), "slow tool never started"
     d.cancel("slow")
     assert done.wait(10)
     thread.join()
@@ -156,3 +168,33 @@ def test_discovery_imports_all_override_tools(toolhost):
     for name in ("terminal", "process_manage", "read_file", "write_file", "patch",
                  "search_files", "execute_code", "browser_exec", "computer_use"):
         assert registry.get_entry(name) is not None, f"tool {name} did not register"
+
+
+def test_child_discovery_does_not_nest_local_run_overrides(tmp_path):
+    """Subprocess proof: the ToolHost's own tool import must load BUILT-INS, never the
+    bundled local-run plugin's overrides. Upstream loads bundled plugins unconditionally
+    and trusts them for overrides, so without suppression the child's terminal handler
+    would be local-run's _route — device calls would nest and be annotated as if they
+    ran on the gateway."""
+    import os
+    import subprocess
+
+    root = PLUGIN_DIR.parent.parent
+    script = (
+        "from toolhost.dispatch import ensure_tools_imported\n"
+        "assert ensure_tools_imported() == 'model_tools'\n"
+        "from hermes_cli.plugins import discover_plugins\n"
+        "discover_plugins(force=True)  # the lazy path tools/approval_prompt.py et al. take on worker threads\n"
+        "from tools.registry import registry\n"
+        "h = registry.get_entry('terminal').handler\n"
+        "mod = getattr(h, '__module__', '') or ''\n"
+        "qual = getattr(h, '__qualname__', '') or ''\n"
+        "assert 'local_run' not in mod and 'local_run' not in qual, f'nested override leaked: {mod}.{qual}'\n"
+        "print('clean-builtins')\n"
+    )
+    env = dict(os.environ, HERMES_HOME=str(tmp_path / "home"),
+               PYTHONPATH=os.pathsep.join([str(root), str(PLUGIN_DIR)]))
+    done = subprocess.run([sys.executable, "-c", script], cwd=str(root), env=env,
+                          capture_output=True, text=True, timeout=180, check=False)
+    assert done.returncode == 0, done.stderr[-800:]
+    assert "clean-builtins" in done.stdout

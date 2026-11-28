@@ -93,7 +93,7 @@ class PromptBridge:
         except Exception as exc:
             with self._lock:
                 self._waiting.pop(prompt_id, None)
-            logger.info("prompt %s (%s) not delivered: %s", prompt_id, kind, exc)
+            logger.info("prompt %s (%s) not delivered: %s", prompt_id, kind, exc, exc_info=True)
             return None
         try:
             return future.result(timeout=timeout)

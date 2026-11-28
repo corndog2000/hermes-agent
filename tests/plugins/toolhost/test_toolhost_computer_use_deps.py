@@ -174,7 +174,7 @@ def test_grant_streams_driver_lines_and_refreshes_report(cu, inject, monkeypatch
         def __init__(self, cmd, **kw):
             self.stdout = iter(["Open System Settings...\n", "granted\n"])
             self.returncode = 0
-        def wait(self):
+        def wait(self, timeout=None):
             return self.returncode
     monkeypatch.setattr(cu.subprocess, "Popen", FakePopen)
     monkeypatch.setattr(cu, "_resolve_binary", lambda: "/pm/cua-driver")

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import sys
 import time
 from typing import Any, Optional
@@ -67,10 +68,13 @@ def _authorize(request_headers, host) -> Optional[str]:
     expected = str(host.config("token", "") or "")
     if not expected:
         return None
-    header = request_headers.get("authorization", "") if hasattr(request_headers, "get") else ""
-    supplied = header.removeprefix("Bearer ").strip() if header.lower().startswith("bearer ") else ""
+    # x-local-run-token wins: behind a remote gateway the Authorization header
+    # belongs to the connection's own credential (the OAuth session the proxy
+    # and gateway auth layers check), and the plugin token carries its slot.
+    supplied = str(request_headers.get("x-local-run-token", "") or "") if hasattr(request_headers, "get") else ""
     if not supplied:
-        supplied = str(request_headers.get("x-local-run-token", "") or "")
+        header = request_headers.get("authorization", "") if hasattr(request_headers, "get") else ""
+        supplied = header.removeprefix("Bearer ").strip() if header.lower().startswith("bearer ") else ""
     return "bad-token" if supplied != expected else None
 
 
@@ -157,13 +161,17 @@ async def answer_prompt(request: Request) -> dict[str, Any]:
     proto = _load_pinned("protocol")
     frame = json.dumps(proto.build_prompt_answer(prompt_id, body.get("value")), default=str)
     device = host.get_device(prompt.device_id)
-    if device is None or device.ws is None or device.loop is None or device.loop.is_closed():
+    if device is None or not device.reachable or (
+            device.transport != "poll" and (device.loop is None or device.loop.is_closed())):
         if not prompt.future.done():
             prompt.future.set_result(None)
         raise HTTPException(status_code=410, detail="device is offline")
     try:
-        await asyncio.wait_for(asyncio.wrap_future(
-            asyncio.run_coroutine_threadsafe(device.ws.send_text(frame), device.loop)), timeout=10)
+        if device.transport == "poll":
+            host.enqueue_poll_frame(prompt.device_id, frame)
+        else:
+            await asyncio.wait_for(asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(device.ws.send_text(frame), device.loop)), timeout=10)
     except Exception as exc:
         if not prompt.future.done():
             prompt.future.set_result(None)
@@ -217,6 +225,33 @@ async def _recv_frame(ws: WebSocket, timeout: Optional[float]) -> Optional[dict[
     return frame if isinstance(frame, dict) else None
 
 
+def _handle_result(host, device_id: str, frame: dict) -> None:
+    host.resolve_pending(frame)
+
+
+def _handle_device_event(host, device_id: str, frame: dict) -> None:
+    host.record_event(device_id, frame)
+    if frame.get("kind") == "prompt_request":
+        _register_prompt_event(host, device_id, frame)
+
+
+_FRAME_HANDLERS = {"result": _handle_result, "event": _handle_device_event}
+# chunk payloads land in v2.1 (process output relay UI); hello = duplicate after resume.
+_IGNORED_FRAMES = frozenset({"chunk", "pong", "hello"})
+
+
+def _apply_device_frame(host, device_id: str, frame: dict[str, Any]) -> None:
+    """One device-originated frame, from either transport (WS ``_serve`` or POST /poll/frame):
+    liveness refresh + dispatch by ``t``."""
+    host.touch(device_id)
+    kind = frame.get("t")
+    handler = _FRAME_HANDLERS.get(kind)
+    if handler is not None:
+        handler(host, device_id, frame)
+    elif kind not in _IGNORED_FRAMES:
+        logger.debug("local-run: ignoring frame %r from %s", kind, device_id)
+
+
 async def _serve(ws: WebSocket, host, device_id: str, loop: asyncio.AbstractEventLoop) -> None:
     """Pump device frames until the socket dies or goes silent past DEAD_SECS.
 
@@ -233,20 +268,7 @@ async def _serve(ws: WebSocket, host, device_id: str, loop: asyncio.AbstractEven
                 return
             if frame is None:
                 return  # disconnect (receive raises/None) — detach in the caller
-            kind = frame.get("t")
-            host.touch(device_id)
-            if kind == "result":
-                host.resolve_pending(frame)
-            elif kind == "event":
-                host.record_event(device_id, frame)
-                if frame.get("kind") == "prompt_request":
-                    _register_prompt_event(host, device_id, frame)
-            elif kind in ("chunk", "pong"):
-                pass  # chunk payloads land in v2.1 (process output relay UI); ack-and-ignore now
-            elif kind == "hello":
-                continue  # duplicate hello after resume: last_seen already touched
-            else:
-                logger.debug("local-run: ignoring frame %r from %s", kind, device_id)
+            _apply_device_frame(host, device_id, frame)
     finally:
         stop.set()
         pinger.cancel()
@@ -263,4 +285,98 @@ async def _ping_loop(ws: WebSocket, device_id: str, stop: asyncio.Event) -> None
         try:
             await ws.send_text(json.dumps({"t": "ping"}))
         except Exception:
+            logger.debug("local-run: ping send failed for %s", device_id, exc_info=True)
             return
+
+
+# ── long-poll transport (plan §2 proxy fallback) ─────────────────────────────
+# Some reverse proxies in front of a remote gateway refuse WS upgrades. The
+# same protocol then rides plain HTTPS: POST /poll/hello registers the device,
+# GET /poll/work long-polls for gateway→device call frames (25s default hold,
+# the plan's cadence), POST /poll/frame returns device→gateway result/event
+# frames. Liveness is the poll cadence (host.POLL_STALE_SECS), not a socket.
+
+POLL_WAIT_DEFAULT_SECS = 25.0
+POLL_WAIT_MAX_SECS = 50.0
+
+
+def _poll_authorize(request: Request) -> None:
+    """Poll routes carry the plugin-token check the WS route does: the gateway's
+    global auth already let the request in, but a mis-proxied /api/plugins/* path
+    must not turn the roster into a public command channel."""
+    reason = _authorize(request.headers, _host())
+    if reason:
+        raise HTTPException(status_code=401, detail=reason)
+
+
+@router.post("/poll/hello")
+async def poll_hello(request: Request) -> dict[str, Any]:
+    """Register a long-poll device with the same ``hello`` frame the WS handshake
+    sends. Re-registration (reconnect after a restart) replaces the old poll
+    session and closes any stale WS the device left behind."""
+    _poll_authorize(request)
+    body = await request.json()
+    hello = body.get("hello") if isinstance(body, dict) else None
+    if not isinstance(hello, dict) or hello.get("t") != "hello":
+        raise HTTPException(status_code=400, detail="hello frame required")
+    device_id = str(hello.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id required")
+    host = _host()
+    host.attach_poll(device_id, asyncio.get_running_loop(), hello, queue.SimpleQueue())
+    logger.info("local-run: poll device %s registered", device_id)
+    return {"ok": True, "heartbeat_secs": PING_INTERVAL_SECS}
+
+
+@router.get("/poll/work")
+async def poll_work(request: Request) -> dict[str, Any]:
+    """Long-poll for queued call frames: holds up to ``wait`` seconds (default 25,
+    cap 50 — under typical proxy read timeouts), returns ``{"frames": [...]}``
+    (JSON strings, protocol-verbatim) as soon as one lands. An empty list just
+    means "poll again" — the request itself is the heartbeat."""
+    _poll_authorize(request)
+    host = _host()
+    device_id = request.query_params.get("device_id", "")
+    device = host.get_device(device_id) if device_id else None
+    if device is None or device.transport != "poll" or device.outbox is None:
+        raise HTTPException(status_code=404, detail="no poll registration (POST /poll/hello first)")
+    host.touch(device_id)
+    try:
+        wait = float(request.query_params.get("wait", POLL_WAIT_DEFAULT_SECS))
+    except ValueError:
+        wait = POLL_WAIT_DEFAULT_SECS
+    wait = min(max(wait, 0.0), POLL_WAIT_MAX_SECS)
+    # SimpleQueue is not asyncio-aware: poll it on the loop at relay-latence
+    # (50ms ≪ the 25s hold this endpoint exists to wait out).
+    deadline = time.monotonic() + wait
+    frames: list[str] = []
+    while True:
+        try:
+            frames.append(device.outbox.get_nowait())
+            break
+        except queue.Empty:
+            if time.monotonic() >= deadline:
+                return {"frames": []}
+            await asyncio.sleep(min(0.05, deadline - time.monotonic()))
+    while True:
+        try:
+            frames.append(device.outbox.get_nowait())
+        except queue.Empty:
+            break
+    return {"frames": frames}
+
+
+@router.post("/poll/frame")
+async def poll_frame(request: Request) -> dict[str, Any]:
+    """One device→gateway frame (``{"device_id", "frame"}``): result, event, pong,
+    prompt_request — handled exactly like the WS receive path."""
+    _poll_authorize(request)
+    body = await request.json()
+    device_id = str(body.get("device_id") or "") if isinstance(body, dict) else ""
+    frame = body.get("frame") if isinstance(body, dict) else None
+    if _host().get_device(device_id) is None:
+        raise HTTPException(status_code=404, detail=f"unknown device: {device_id}")
+    if not isinstance(frame, dict):
+        raise HTTPException(status_code=400, detail="frame must be an object with a string 't'")
+    _apply_device_frame(_host(), device_id, frame)
+    return {"ok": True}

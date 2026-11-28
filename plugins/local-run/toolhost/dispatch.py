@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import threading
 from typing import Any, Callable, Optional
 
@@ -45,6 +46,33 @@ _FALLBACK_TOOL_MODULES = (
 
 _discovery_lock = threading.Lock()
 _discovery_state: Optional[str] = None  # "model_tools" | "per-module" once attempted
+_plugin_loading_disabled = False
+
+
+def disable_plugin_loading() -> None:
+    """Built-ins only, process-wide, for the whole child lifetime.
+
+    Upstream lazily calls ``hermes_cli.plugins.discover_plugins()`` /
+    ``_ensure_plugins_discovered()`` from several tool modules (approval_prompt,
+    mcp handlers, skills) on worker threads, so a scope-local
+    ``suppress_plugin_discovery()`` cannot cover them. Without this, the bundled
+    local-run plugin loads INSIDE the ToolHost child (bundled plugins now load
+    unconditionally and are trusted for overrides), its overrides nest around the
+    real tools, and every device result comes back annotated "ran on gateway
+    server".
+
+    HERMES_SAFE_MODE is core's existing discovery-skip flag
+    (``PluginManager.discover_and_load`` returns before scanning, even with
+    ``force=True``); its only other consumers (outbound webhooks, shell hooks)
+    are inert in a headless tool executor. Set here — not in the supervisor —
+    so every child entry point is covered (``-m toolhost``, test harnesses)
+    and no core attribute is rebound.
+    """
+    global _plugin_loading_disabled
+    if _plugin_loading_disabled:
+        return
+    os.environ["HERMES_SAFE_MODE"] = "1"
+    _plugin_loading_disabled = True
 
 
 def ensure_tools_imported() -> Optional[str]:
@@ -54,19 +82,23 @@ def ensure_tools_imported() -> Optional[str]:
         if _discovery_state is not None:
             return _discovery_state
         try:
-            import model_tools  # noqa: F401 — the import itself runs discovery
+            # The child must run the BUILT-INS, never its own plugin: importing model_tools runs
+            # plugin discovery, and upstream now loads bundled plugins unconditionally with
+            # override rights ("bundled plugins are trusted"). See disable_plugin_loading().
+            disable_plugin_loading()
+            import model_tools
             _discovery_state = "model_tools"
         except Exception as exc:
             logger.warning(
                 "model_tools import failed (%s: %s); falling back to per-module tool imports",
-                type(exc).__name__, exc)
+                type(exc).__name__, exc, exc_info=True)
             imported = 0
             for module_name in _FALLBACK_TOOL_MODULES:
                 try:
                     importlib.import_module(module_name)
                     imported += 1
                 except Exception as mod_exc:
-                    logger.warning("Could not import tool module %s: %s", module_name, mod_exc)
+                    logger.warning("Could not import tool module %s: %s", module_name, mod_exc, exc_info=True)
             _discovery_state = "per-module" if imported else None
             if _discovery_state is None:
                 logger.error("No fallback tool modules imported; only plugin-registered tools will resolve")

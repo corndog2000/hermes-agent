@@ -84,7 +84,7 @@ def test_fail_all_settles_open_prompts_none(toolhost):
     bridge = _bridge(sent)
 
     def _answer_late():
-        time.sleep(0.05)
+        time.sleep(0.05)  # health: allow HX013 -- the delay IS the behaviour under test: fail_all must land after ask() is already waiting
         bridge.fail_all()
 
     t = threading.Thread(target=_answer_late)

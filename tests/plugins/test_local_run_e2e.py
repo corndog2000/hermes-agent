@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import socket
 import sys
 import threading
@@ -23,6 +24,14 @@ from fastapi import FastAPI
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = ROOT / "plugins" / "local-run"
 TOKEN = "integration-token"
+
+
+@pytest.fixture(autouse=True)
+def _quarantine_safe_mode(monkeypatch):
+    """The client runs on an in-process thread here, and ToolDispatcher.run()
+    sets HERMES_SAFE_MODE process-wide — harmless in the real device child,
+    fatal for plugin discovery in every test file that runs after this one."""
+    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
 
 
 def _free_port() -> int:
@@ -77,6 +86,9 @@ def _install_overrides(plugin_init_spec_name="_hermes_localrun_init_e2e"):
 
         def get_config(self, key, default=None):
             return {"token": TOKEN, "fallback_to_gateway": True}.get(key, default)
+
+        def has_capability(self, capability):
+            return True
 
         def register_tool(self, **kw):
             self.tools[kw["name"]] = kw

@@ -28,10 +28,21 @@ logger = logging.getLogger("local-run.host")
 
 AUDIT_LIMIT = 200
 CLAIM_PERSIST_LIMIT = 500
+# Audit entries older than this are pruned (plan §3: "audit log = the job frames
+# themselves, pruned on TTL"). The ring bound already caps volume; the TTL caps
+# how long one stale burst can push real history out.
+AUDIT_TTL_SECS = 7 * 24 * 3600.0
+# A pairing code that was never redeemed (nobody ran `toolhost pair`): expired
+# codes are pruned on every issue/redeem.
+PAIR_CODE_TTL_SECS = 600.0
 # A device-side prompt (vault password / 2FA code / card confirm) the pane hasn't
 # answered in this long is stale: the device's own wait expires first (its data
 # carries the timeout); this is only the gateway-side hygiene bound.
 PROMPT_TTL_SECS = 300.0
+# A long-poll device (plan §2 proxy fallback: WS upgrade refused, HTTPS long-poll
+# instead) refreshes on every /poll/work (client waits ~25s). Two missed polls
+# plus slack means the device is gone — lazily, at the next gate check.
+POLL_STALE_SECS = 90.0
 
 
 @dataclass
@@ -47,11 +58,26 @@ class Device:
     connected_at: float = 0.0
     last_seen: float = 0.0
     processes: list[Any] = field(default_factory=list)
+    # Long-poll transport: outbox is a queue.SimpleQueue of JSON frame strings
+    # drained by GET /poll/work (thread-safe by design: producers are gateway
+    # worker threads, the consumer is whatever loop serves the poll request).
+    transport: str = "ws"
+    outbox: Any = None
+
+    @property
+    def reachable(self) -> bool:
+        """Call-deliverable now: live WS, or a poll registration seen inside the
+        stale window (a poll device that stopped polling is already gone)."""
+        if self.ws is not None:
+            return True
+        return (self.transport == "poll" and self.outbox is not None
+                and time.time() - self.last_seen < POLL_STALE_SECS)
 
     def public(self) -> dict[str, Any]:
         return {"device_id": self.device_id, "name": self.name, "os": self.os_name,
                 "platform": self.platform, "host_version": self.host_version,
-                "runtime_version": self.runtime_version, "online": self.ws is not None,
+                "runtime_version": self.runtime_version, "online": self.reachable,
+                "transport": self.transport,
                 "connected_at": self.connected_at, "last_seen": self.last_seen,
                 "processes": list(self.processes)}
 
@@ -86,6 +112,11 @@ class LocalRunHost:
         self._audit: deque[dict[str, Any]] = deque(maxlen=AUDIT_LIMIT)
         self._events: deque[dict[str, Any]] = deque(maxlen=AUDIT_LIMIT)
         self._state_persist: Optional[Callable[[dict[str, Any]], None]] = None
+        # P7 device keys: pairing codes (single-use), bound public keys, and the
+        # optional require_device_keys policy. Persisted through bind_pairing().
+        self._pair_codes: dict[str, dict[str, Any]] = {}   # code -> {expires, device_name}
+        self._device_keys: dict[str, dict[str, Any]] = {}  # device_id -> {pubkey, name, os, paired_at}
+        self._pairing_persist: Optional[Callable[[dict[str, Any]], None]] = None
 
     # ── persistence seam (PluginState lives in __init__.py; inject a writer) ──
     def bind_config(self, get_config: Callable[[str, Any], Any]) -> None:
@@ -155,6 +186,47 @@ class LocalRunHost:
             self._audit_event("device_online", device_id)
             return device
 
+    def attach_poll(self, device_id: str, loop: asyncio.AbstractEventLoop,
+                    hello: dict[str, Any], outbox: Any) -> Device:
+        """Long-poll registration (plan §2 proxy fallback: WS upgrade refused by the reverse
+        proxy, HTTPS long-poll instead). Same roster/audit as ``attach``; frames flow through
+        ``outbox`` (a thread-safe ``queue.SimpleQueue`` of JSON strings) and liveness is the
+        poll cadence (``POLL_STALE_SECS``), not a socket."""
+        with self._lock:
+            previous = self._devices.get(device_id)
+            now = time.time()
+            device = Device(
+                device_id=device_id,
+                name=str(hello.get("name") or device_id),
+                os_name=str(hello.get("os") or ""),
+                platform=str(hello.get("platform") or ""),
+                host_version=str(hello.get("host_version") or ""),
+                runtime_version=str(hello.get("runtime_version") or ""),
+                loop=loop,
+                connected_at=now,
+                last_seen=now,
+                transport="poll",
+                outbox=outbox,
+            )
+            self._devices[device_id] = device
+            if previous is not None:
+                self._audit_event("device_replaced", device_id)
+                if previous.ws is not None and previous.loop is not None and not previous.loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(_close_ws(previous.ws), previous.loop)
+            self._audit_event("device_online", device_id)
+            return device
+
+    def enqueue_poll_frame(self, device_id: str, frame_json: str) -> None:
+        """Hand one gateway→device frame to a poll device's outbox (worker thread;
+        ``queue.SimpleQueue`` is thread-safe, no loop hop needed). Raises
+        ``KeyError`` when the device has no poll registration (caller falls back)."""
+        with self._lock:
+            device = self._devices.get(device_id)
+            if device is None or device.transport != "poll" or device.outbox is None:
+                raise KeyError(f"device {device_id} has no live poll outbox")
+            outbox = device.outbox
+        outbox.put_nowait(frame_json)
+
     def detach(self, device_id: str, ws: Any) -> None:
         """Evict only if the CURRENT registration is *this* socket (a reconnect already replaced
         it → the dying old task must not evict the new device)."""
@@ -182,7 +254,7 @@ class LocalRunHost:
     def online_device(self, device_id: str) -> Optional[Device]:
         with self._lock:
             device = self._devices.get(device_id)
-            return device if device is not None and device.ws is not None else None
+            return device if device is not None and device.reachable else None
 
     def devices(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -221,7 +293,7 @@ class LocalRunHost:
                 candidates.append(default_device)
             for device_id in candidates:
                 device = self._devices.get(device_id)
-                if device is not None and device.ws is not None:
+                if device is not None and device.reachable:
                     return device
             return None
 
@@ -237,7 +309,7 @@ class LocalRunHost:
         already left can never strand this future (returns False → caller raises)."""
         with self._lock:
             device = self._devices.get(device_id)
-            if device is None or device.ws is None:
+            if device is None or not device.reachable:
                 return False
             self._pending[call_id] = _Pending(device_id, future)
             return True
@@ -280,7 +352,7 @@ class LocalRunHost:
         """Track one pending device prompt; False when the device already left."""
         with self._lock:
             device = self._devices.get(device_id)
-            if device is None or device.ws is None:
+            if device is None or not device.reachable:
                 return False
             self._prompts[prompt_id] = _Prompt(prompt_id, device_id, kind, dict(data),
                                                time.time(), future)
@@ -330,7 +402,7 @@ async def _close_ws(ws: Any) -> None:
     try:
         await ws.close(code=1000)
     except Exception:  # health: allow BLE001 -- the replaced socket may already be gone
-        pass
+        logger.debug("closing superseded device socket failed", exc_info=True)
 
 
 _HOST: Optional[LocalRunHost] = None

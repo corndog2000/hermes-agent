@@ -31,7 +31,7 @@ def live_process_ids() -> list[str]:
         with registry._lock:
             return [s.id for s in registry._running.values() if not s.exited]
     except Exception as exc:
-        logger.warning("live_process_ids failed: %s", exc)
+        logger.warning("live_process_ids failed: %s", exc, exc_info=True)
         return []
 
 
@@ -70,7 +70,7 @@ class ProcessNotificationRelay:
         try:
             registry = _registry()
         except Exception as exc:
-            logger.debug("process registry unavailable: %s", exc)
+            logger.debug("process registry unavailable: %s", exc, exc_info=True)
             return 0
         emitted = 0
         completion_queue: queue.Queue = registry.completion_queue
@@ -95,7 +95,7 @@ class ProcessNotificationRelay:
         try:
             self._send(frame)
         except Exception as exc:
-            logger.debug("process notification dropped (not connected?): %s", exc)
+            logger.debug("process notification dropped (not connected?): %s", exc, exc_info=True)
             return 0
         return 1
 

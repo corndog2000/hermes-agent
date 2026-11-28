@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import shutil
 import sys
 from typing import Any, Callable, Optional
@@ -45,6 +46,9 @@ def _store_dir() -> Any:
     return paths.writable_store_root()
 
 
+logger = logging.getLogger("toolhost.browser_deps")
+
+
 def _chromium_path() -> Optional[str]:
     from hermes_cli.browser_runtime import chromium_executable
     found = chromium_executable()
@@ -56,6 +60,7 @@ def _pm_binary(name: str) -> Optional[str]:
         from pm import installed_package
         installed = installed_package(name)
     except Exception:
+        logger.debug("pm lookup for %s failed", name, exc_info=True)
         return None
     return str(installed.binary) if installed is not None and installed.binary else None
 
@@ -70,8 +75,8 @@ def check_report() -> dict[str, Any]:
     try:
         store_root = str(_store_dir())
         free_bytes = shutil.disk_usage(store_root).free
-    except Exception:
-        pass  # no PM store on this machine (exotic checkout): the UI just skips the disk row
+    except Exception:  # no PM store on this machine (exotic checkout): the UI just skips the disk row
+        logger.debug("browser deps disk probe failed", exc_info=True)
     missing = [name for name in REQUIRED if not {"chromium": chromium}.get(name)]
     return {
         "harness": harness,
@@ -99,7 +104,7 @@ def install(to_install: list[str], progress: Optional[Callable[[str, int, int, s
         _emit({"event": "start", "package": name})
         try:
             pm.ensure(name, explicit=True, progress=_progress)
-        except Exception as exc:  # InstallError, download/worker failure
+        except Exception as exc:  # health: allow BLE001 -- install boundary: the failure reaches the onboarding UI as an error event and exit 1
             _emit({"event": "error", "package": name, "error": f"{type(exc).__name__}: {exc}"})
             return 1
         _emit({"event": "done", "package": name})

@@ -99,6 +99,16 @@ def register(ctx) -> None:
                      "See: hermes local-run status"))
     ctx.on_unload(_make_on_unload(host_module))
 
+    # tools.override is a declared privileged capability (plugin.yaml): bundled builds are
+    # trusted, installed copies need the consent grant. Without it the built-ins stay in
+    # place and every tool runs on the gateway — degrade gracefully, don't half-install.
+    if not ctx.has_capability("tools.override"):
+        logger.warning(
+            "local-run: tools.override not granted; built-in tools stay in place "
+            "(grant: hermes plugins enable local-run --allow-tool-override, or the consent prompt)"
+        )
+        return
+
     if _install_overrides(ctx, host, bus_module):
         return
     threading.Thread(
@@ -135,7 +145,7 @@ def _bootstrap_overrides(ctx, host, bus_module: ModuleType) -> None:
     try:
         importlib.import_module("model_tools")  # runs built-in discovery; heavy, off the load path
     except Exception as exc:  # pragma: no cover - env-specific import failure
-        logger.warning("local-run: tool discovery failed (%s); overrides not installed", exc)
+        logger.warning("local-run: tool discovery failed (%s); overrides not installed", exc, exc_info=True)
         return
     if not _install_overrides(ctx, host, bus_module):
         logger.warning("local-run: built-in tools still absent; overrides not installed")

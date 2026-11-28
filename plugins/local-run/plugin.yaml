@@ -4,6 +4,8 @@ description: "Execute agent tools on a paired laptop instead of the gateway mach
 author: "@joesc (fork), NousResearch (plugin API)"
 kind: standalone
 api: api.py
+capabilities:
+  - tools.override
 provides_tools:
   - terminal
   - process_manage

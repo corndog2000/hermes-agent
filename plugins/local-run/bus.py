@@ -55,9 +55,10 @@ def dispatch_tool(host: LocalRunHost, device: Device, tool: str, args: dict[str,
     already offline or its loop is gone (caller falls back); a timeout returns ``ok=False``
     with an error payload (the device may still finish — its late result is dropped)."""
     loop = device.loop
-    if loop is None or loop.is_closed():
+    # Poll devices deliver through the thread-safe outbox: no event loop needed.
+    if device.transport != "poll" and (loop is None or loop.is_closed()):
         raise DeviceUnavailable(f"device {device.device_id} has no live event loop")
-    if device.ws is None:
+    if not device.reachable:
         raise DeviceUnavailable(f"device {device.device_id} is offline")
 
     call_id = host.new_call_id()
@@ -73,8 +74,13 @@ def dispatch_tool(host: LocalRunHost, device: Device, tool: str, args: dict[str,
     timeout = frame["timeout_secs"] + 15.0  # device-side handler timeout + slack
     try:
         try:
-            asyncio.run_coroutine_threadsafe(
-                device.ws.send_text(json.dumps(frame, default=str)), loop).result(timeout=15)
+            if device.transport == "poll":
+                # Long-poll device: the frame waits in the outbox until its next
+                # GET /poll/work (KeyError → the generic handler below fails the call).
+                host.enqueue_poll_frame(device.device_id, json.dumps(frame, default=str))
+            else:
+                asyncio.run_coroutine_threadsafe(
+                    device.ws.send_text(json.dumps(frame, default=str)), loop).result(timeout=15)
         except TimeoutError as exc:
             raise DeviceUnavailable(f"device {device.device_id} stalled accepting the frame") from exc
         try:

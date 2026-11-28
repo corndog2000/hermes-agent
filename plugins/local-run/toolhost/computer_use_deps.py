@@ -19,6 +19,7 @@ install progress and grant output while the child runs.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -35,6 +36,11 @@ CUA_DRIVER_ESTIMATE_BYTES = 150 * 1024 * 1024
 WARN_WAYLAND = "wayland_x11_recommended"
 
 
+logger = logging.getLogger("toolhost.computer_use_deps")
+
+GRANT_TIMEOUT_SECS = 180
+
+
 def _emit(obj: dict[str, Any]) -> None:
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
@@ -47,6 +53,7 @@ def _status() -> dict[str, Any]:
 
         return computer_use_status()
     except Exception as exc:  # missing deps, config error, bad plugin state
+        logger.debug("computer-use status probe failed", exc_info=True)
         return {"platform": sys.platform, "platform_supported": False, "installed": False,
                 "version": None, "ready": None, "can_grant": False, "checks": [],
                 "accessibility": None, "screen_recording": None, "error": f"status probe failed: {exc}"}
@@ -68,6 +75,7 @@ def _native_wayland_opt_in() -> bool:
 
         return bool(load_config().get("computer_use", {}).get("native_wayland", False))
     except Exception:
+        logger.debug("native_wayland config read failed", exc_info=True)
         return False
 
 
@@ -78,6 +86,7 @@ def _store_disk() -> tuple[Optional[str], Optional[int]]:
         root = paths.writable_store_root()
         return str(root), shutil.disk_usage(root).free
     except Exception:
+        logger.debug("cua store/disk probe failed", exc_info=True)
         return None, None  # no PM store on this machine: the UI skips the disk row
 
 
@@ -90,6 +99,7 @@ def check_report() -> dict[str, Any]:
 
         backend = configured_backend_name() or DEFAULT_BACKEND
     except Exception:
+        logger.debug("computer-use backend probe failed; assuming default", exc_info=True)
         backend = "cua"
     display = _display_server()
     wayland_opt_in = display == "wayland" and _native_wayland_opt_in()
@@ -129,6 +139,7 @@ def _child_env() -> dict[str, str]:
 
         return sanitized_cua_driver_env()
     except Exception:
+        logger.debug("cua child env sanitizing failed; passing os.environ", exc_info=True)
         return dict(os.environ)
 
 
@@ -138,6 +149,7 @@ def _resolve_binary() -> Optional[str]:
 
         return resolve_cua_driver_cmd()
     except Exception:
+        logger.debug("cua-driver binary resolution failed", exc_info=True)
         return None
 
 
@@ -161,6 +173,7 @@ def _macos_register_app() -> None:
                         "LaunchServices.framework/Support/lsregister", "-f", str(app)],
                        capture_output=True, text=True, timeout=15, check=False)
     except Exception as exc:
+        logger.debug("macOS app registration failed", exc_info=True)
         _emit({"event": "note", "message": f"macOS app registration skipped: {exc}"})
 
 
@@ -177,7 +190,7 @@ def install(progress: Optional[Callable[[str, int, int, str], None]] = None) -> 
     _emit({"event": "start", "package": "cua-driver"})
     try:
         pm.ensure("cua-driver", explicit=True, progress=_progress)
-    except Exception as exc:  # InstallError, download/worker failure
+    except Exception as exc:  # health: allow BLE001 -- install boundary: the failure reaches the onboarding UI as an error event and exit 1
         _emit({"event": "error", "package": "cua-driver", "error": f"{type(exc).__name__}: {exc}"})
         return 1
     _emit({"event": "done", "package": "cua-driver"})
@@ -210,6 +223,7 @@ def grant() -> int:
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                 errors="replace", env=_child_env(), stdin=subprocess.DEVNULL)
     except Exception as exc:
+        logger.debug("cua-driver permissions grant spawn failed", exc_info=True)
         _emit({"event": "error", "error": f"cua-driver permissions grant failed: {exc}"})
         return 2
     assert proc.stdout is not None
@@ -217,7 +231,14 @@ def grant() -> int:
         line = line.rstrip()
         if line:
             _emit({"event": "grant_line", "line": line})
-    code = proc.wait()
+    try:
+        code = proc.wait(timeout=GRANT_TIMEOUT_SECS)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        _emit({"event": "error",
+               "error": f"cua-driver permissions grant timed out after {GRANT_TIMEOUT_SECS}s"})
+        return 2
     _emit({"event": "report", **check_report()})
     return code
 

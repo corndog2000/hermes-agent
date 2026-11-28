@@ -77,6 +77,9 @@ class FakeCtx:
     def get_config(self, key, default=None):
         return self.settings.get(key, default)
 
+    def has_capability(self, capability):
+        return True
+
     def register_tool(self, *, name, toolset, schema, handler, override=False, emoji="", **kw):
         if not override:
             raise AssertionError("local-run must register overrides with override=True")
@@ -216,7 +219,7 @@ def test_disconnect_midcall_reports_error_not_reexecuted(gateway):
         host.claim("s3", "dev-2")
 
         def drop_later():
-            time.sleep(0.05)
+            time.sleep(0.05)  # health: allow HX013 -- the delay IS the behaviour under test: the socket drops while the call is mid-flight
             host.detach("dev-2", None)
 
         threading.Thread(target=drop_later, daemon=True).start()

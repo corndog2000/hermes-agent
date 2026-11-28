@@ -8,6 +8,7 @@ the REAL registry with timeout/cap/cancel semantics.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -62,11 +63,14 @@ def toolhost_path(tmp_path, monkeypatch):
             del sys.modules[key]
 
 
-def test_dispatch_runs_real_registry_tools(toolhost_path):
+def test_dispatch_runs_real_registry_tools(toolhost_path, monkeypatch):
     import model_tools
 
     from toolhost.dispatch import ToolDispatcher
 
+    # dispatcher.run() sets HERMES_SAFE_MODE process-wide — correct in the device
+    # child process, but it would poison plugin discovery for every later test.
+    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     d = ToolDispatcher()
     try:
         result = d.run({"id": "c1", "tool": "terminal", "args": {"command": "echo toolhost-unit"}, "timeout_secs": 60})
@@ -79,11 +83,12 @@ def test_dispatch_runs_real_registry_tools(toolhost_path):
         d.shutdown()
 
 
-def test_dispatch_timeout_returns_error_frame(toolhost_path):
+def test_dispatch_timeout_returns_error_frame(toolhost_path, monkeypatch):
     import model_tools
 
     from toolhost.dispatch import ToolDispatcher
 
+    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     d = ToolDispatcher()
     try:
         # timeout_secs bounds the *gateway-side* wait frame; the sleep must outlive it.

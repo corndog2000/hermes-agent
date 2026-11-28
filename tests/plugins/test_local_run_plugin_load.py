@@ -75,6 +75,7 @@ def _run(tmp_path: Path, warm: bool) -> str:
         capture_output=True, text=True, timeout=180,
         env={**__import__("os").environ, "HERMES_HOME": str(home)},
         cwd=str(ROOT),
+        check=False,
     )
     assert proc.returncode == 0, f"loader run failed:\n{proc.stdout}\n{proc.stderr}"
     return proc.stdout + proc.stderr
