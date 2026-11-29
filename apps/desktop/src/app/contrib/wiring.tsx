@@ -172,7 +172,6 @@ import {
 } from './hooks/use-background-sync'
 import { useDesktopIntegrations } from './hooks/use-desktop-integrations'
 import { useDesktopMetrics } from './hooks/use-desktop-metrics'
-import { useLocalRunSessionClaim } from './hooks/use-local-run-claim'
 import { usePetBridge } from './hooks/use-pet-bridge'
 import { PreviewSigninsBoot } from './hooks/use-preview-signins-boot'
 import { useQuickEntryBridge } from './hooks/use-quick-entry-bridge'
@@ -931,13 +930,6 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     gatewayOpen: gatewayState === 'open',
     pathname: location.pathname,
     profile: activeGatewayProfile
-  })
-
-  // The last-focused window claims its active chat session for this machine's
-  // local-run device while its ToolHost runs and the gateway lists it online.
-  useLocalRunSessionClaim({
-    enabled: gatewayState === 'open' && !isAuxiliaryWindow(),
-    sessionKey: selectedStoredSessionId
   })
 
   const activeIsMessaging =

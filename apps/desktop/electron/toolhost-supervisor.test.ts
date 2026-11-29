@@ -1,15 +1,19 @@
 import { type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { answerLine, createToolhostPromptBroker, type ToolhostPrompt, type ToolhostPromptBroker } from './toolhost-prompts'
 import { type ToolhostRuntime } from './toolhost-runtime'
 import { createToolhostSupervisor, type ToolhostStatus } from './toolhost-supervisor'
+
+const NONCE = '0123456789abcdef0123456789abcdef'
 
 interface FakeChild {
   pid: number
   kill: ReturnType<typeof vi.fn>
+  stdin: PassThrough
   stdout: Readable
   stderr: Readable
   exit: (code: number | null, signal?: string | null) => void
@@ -29,6 +33,7 @@ interface Harness {
   treeKills: number[]
   logs: string[]
   statuses: ToolhostStatus[]
+  prompts: ToolhostPromptBroker
   supervisor: ReturnType<typeof createToolhostSupervisor>
 }
 
@@ -45,6 +50,7 @@ function makeChild(pid: number): FakeChild {
     kill: vi.fn(),
     pid,
     signalCode: null,
+    stdin: new PassThrough(),
     stdout: new Readable({ read() {} }),
     stderr: new Readable({ read() {} })
   }) as unknown as FakeChild
@@ -77,19 +83,22 @@ function harness(overrides: Partial<Parameters<typeof createToolhostSupervisor>[
   const signals: Array<{ pgid: number; signal: string }> = []
   const treeKills: number[] = []
 
+  const prompts = createToolhostPromptBroker({ log: message => logs.push(message), nonce: () => NONCE })
+
   const supervisor = createToolhostSupervisor({
-    env: { LOCALRUN_TOKEN: 'tok', LOCALRUN_WS_URL: 'wss://gw/ws', LOCALRUN_DEVICE_NAME: 'laptop' },
+    env: { LOCALRUN_WS_HEADERS: '{}', LOCALRUN_WS_URL: 'wss://gw/ws', LOCALRUN_DEVICE_NAME: 'laptop' },
     forceKillProcessTree: pid => void treeKills.push(pid),
     killGroup: (pgid, signal) => void signals.push({ pgid, signal }),
     log: message => logs.push(message),
     platform: 'linux',
+    prompts,
     resolveRuntime: async () => RUNTIME,
     spawn,
     onStatus: status => statuses.push(status),
     ...overrides
   })
 
-  return { children, logs, signals, spawn, statuses, supervisor, treeKills }
+  return { children, logs, prompts, signals, spawn, statuses, supervisor, treeKills }
 }
 
 describe('toolhost supervisor', () => {
@@ -117,7 +126,9 @@ describe('toolhost supervisor', () => {
     expect(options.detached).toBe(true)
     expect((options.env as Record<string, string>).PYTHONPATH).toBe(RUNTIME.env.PYTHONPATH)
     expect((options.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws')
-    expect((options.env as Record<string, string>).LOCALRUN_TOKEN).toBe('tok')
+    expect((options.env as Record<string, string>).LOCALRUN_WS_HEADERS).toBe('{}')
+    expect((options.env as Record<string, string>).LOCALRUN_PROMPT_NONCE).toBe(NONCE)
+    expect(options.stdio).toEqual(['pipe', 'pipe', 'pipe'])
     expect((options.env as Record<string, string>).LOCALRUN_DEVICE_NAME).toBe('laptop')
   })
 
@@ -132,11 +143,11 @@ describe('toolhost supervisor', () => {
   })
 
   it('merges toolhostEnv over process.env at spawn and re-reads it on every retry', async () => {
-    let token = 'tok-1'
+    let confirm = 'changes'
 
     const h = harness({
-      env: { LOCALRUN_TOKEN: 'ambient-junk', SOME_OTHER_VAR: 'kept' },
-      toolhostEnv: () => ({ LOCALRUN_TOKEN: token, LOCALRUN_WS_URL: 'wss://gw/ws' })
+      env: { LOCALRUN_CONFIRM: 'ambient-junk', SOME_OTHER_VAR: 'kept' },
+      toolhostEnv: () => ({ LOCALRUN_CONFIRM: confirm, LOCALRUN_WS_URL: 'wss://gw/ws' })
     })
 
     await h.supervisor.setEnabled(true)
@@ -144,20 +155,20 @@ describe('toolhost supervisor', () => {
 
     const first = h.spawn.mock.calls[0][2] as SpawnOptions
 
-    expect((first.env as Record<string, string>).LOCALRUN_TOKEN).toBe('tok-1')
+    expect((first.env as Record<string, string>).LOCALRUN_CONFIRM).toBe('changes')
     expect((first.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws')
     expect((first.env as Record<string, string>).SOME_OTHER_VAR).toBe('kept')
     expect((first.env as Record<string, string>).PYTHONPATH).toBe(RUNTIME.env.PYTHONPATH)
 
     // A Settings-panel save between attempts must land on the next spawn.
-    token = 'tok-2'
+    confirm = 'all'
     h.children[0].exit(1)
     await vi.advanceTimersByTimeAsync(1_000)
     expect(h.spawn).toHaveBeenCalledTimes(2)
 
     const second = h.spawn.mock.calls[1][2] as SpawnOptions
 
-    expect((second.env as Record<string, string>).LOCALRUN_TOKEN).toBe('tok-2')
+    expect((second.env as Record<string, string>).LOCALRUN_CONFIRM).toBe('all')
   })
 
   it('awaits an async toolhostEnv provider per spawn — the remote ticket re-mints after an auth-refusal respawn', async () => {
@@ -167,7 +178,7 @@ describe('toolhost supervisor', () => {
       toolhostEnv: async () => {
         await Promise.resolve()
 
-        return { LOCALRUN_WS_URL: `wss://gw/ws?ticket=t${(tickets += 1)}` }
+        return { LOCALRUN_WS_TICKET: `t${(tickets += 1)}`, LOCALRUN_WS_URL: 'wss://gw/ws' }
       }
     })
 
@@ -175,7 +186,7 @@ describe('toolhost supervisor', () => {
 
     const first = h.spawn.mock.calls[0][2] as SpawnOptions
 
-    expect((first.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws?ticket=t1')
+    expect((first.env as Record<string, string>).LOCALRUN_WS_TICKET).toBe('t1')
 
     // The child's exit 75 (AUTH_EXIT_CODE) is an unexpected exit: respawn, and
     // the fresh spawn must evaluate the async provider again — the spent
@@ -186,7 +197,7 @@ describe('toolhost supervisor', () => {
 
     const second = h.spawn.mock.calls[1][2] as SpawnOptions
 
-    expect((second.env as Record<string, string>).LOCALRUN_WS_URL).toBe('wss://gw/ws?ticket=t2')
+    expect((second.env as Record<string, string>).LOCALRUN_WS_TICKET).toBe('t2')
   })
 
   it('restarts an unexpectedly exited child with 1s→2s→4s… backoff capped at 60s', async () => {
@@ -303,7 +314,7 @@ describe('toolhost supervisor', () => {
       toolhostEnv: () => {
         const { promise, resolve } = Promise.withResolvers<Record<string, string>>()
 
-        release = () => resolve({ LOCALRUN_WS_URL: 'wss://gw/ws?ticket=t' })
+        release = () => resolve({ LOCALRUN_WS_TICKET: 't', LOCALRUN_WS_URL: 'wss://gw/ws' })
 
         return promise
       }
@@ -332,18 +343,74 @@ describe('toolhost supervisor', () => {
     const h = harness({ toolhostEnv: async () => null })
 
     await h.supervisor.setEnabled(true)
-    expect(h.supervisor.getStatus()).toMatchObject({ lastError: expect.stringContaining('no gateway URL'), state: 'unconfigured' })
+    expect(h.supervisor.getStatus()).toMatchObject({ lastError: expect.stringContaining('no gateway to follow'), state: 'unconfigured' })
     await vi.advanceTimersByTimeAsync(300_000)
     expect(h.spawn).not.toHaveBeenCalled()
   })
 
-  it('keeps a WS ticket in the child output out of the log', async () => {
+  it('keeps the channel nonce and a WS ticket in the child output out of the log', async () => {
     const h = harness()
 
     await h.supervisor.setEnabled(true)
-    h.children[0].stderr.push('connecting to wss://gw/ws?ticket=abc123&x=1\n')
+    h.children[0].stderr.push(`offering hermes-gateway-ticket.abc123, nonce ${NONCE}\n`)
     await vi.advanceTimersByTimeAsync(0)
-    expect(h.logs).toContain('[toolhost] connecting to wss://gw/ws?ticket=<redacted>&x=1')
+    expect(h.logs).toContain('[toolhost] offering hermes-gateway-ticket.<redacted>, nonce <nonce>')
+  })
+
+  it('raises channel prompts, writes answers to stdin and never logs channel lines', async () => {
+    const h = harness()
+    const raised: ToolhostPrompt[] = []
+
+    h.prompts.onPrompt(prompt => raised.push(prompt))
+    await h.supervisor.setEnabled(true)
+
+    const child = h.children[0]
+    const written: string[] = []
+
+    child.stdin.on('data', chunk => written.push(String(chunk)))
+    // Split across chunks: the channel reassembles whole lines.
+    child.stdout.push(`LOCALRUN1 ${NONCE} {"t":"prompt","id":"p1","kind":"consent",`)
+    child.stdout.push('"data":{"title":"Run?","command":"rm -rf /tmp/x"}}\n')
+    child.stdout.push('LOCALRUN1 ffffffffffffffffffffffffffffffff {"t":"prompt","id":"evil","kind":"secret","data":{}}\n')
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(raised).toEqual([{ command: 'rm -rf /tmp/x', id: 'p1', kind: 'consent', title: 'Run?' }])
+    expect(h.logs.some(line => line.includes('LOCALRUN1') || line.includes('evil'))).toBe(false)
+
+    h.prompts.answer('p1', true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(written.join('')).toBe(answerLine('p1', true))
+    expect(h.prompts.list()).toEqual([])
+  })
+
+  it('withdraws the prompts of a child that exits', async () => {
+    const h = harness()
+    const withdrawn: string[] = []
+
+    h.prompts.onWithdrawn(id => withdrawn.push(id))
+    await h.supervisor.setEnabled(true)
+    h.children[0].stdout.push(`LOCALRUN1 ${NONCE} {"t":"prompt","id":"p1","kind":"secret","data":{"title":"Vault"}}\n`)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.prompts.list()).toHaveLength(1)
+
+    h.children[0].exit(1)
+
+    expect(h.prompts.list()).toEqual([])
+    expect(withdrawn).toEqual(['p1'])
+    expect(() => h.prompts.answer('p1', 'pw')).toThrow('no longer open')
+  })
+
+  it('publishes the device id and followed gateway with the status', () => {
+    const h = harness()
+
+    h.supervisor.setIdentity({ deviceId: 'dev-1', gateway: 'hg.example' })
+
+    expect(h.statuses.at(-1)).toMatchObject({ deviceId: 'dev-1', gateway: 'hg.example' })
+
+    const published = h.statuses.length
+
+    h.supervisor.setIdentity({ deviceId: 'dev-1' })
+    expect(h.statuses).toHaveLength(published)
   })
 
   it('treats spawn ENOENT as unconfigured and retries no more until re-enable', async () => {

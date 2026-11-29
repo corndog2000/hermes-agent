@@ -107,9 +107,8 @@ function buildGatewayWsUrlWithTicket(baseUrl, ticket) {
 }
 
 /** ToolHost child dial URL (fork): the local-run plugin's WS endpoint on this
- *  base, path prefix preserved. Used when the machine store holds no persisted
- *  dial URL, so the ToolHost follows the app's active backend instead of the
- *  package default. */
+ *  base, path prefix preserved. The ToolHost always dials the app's primary
+ *  connection through it (toolhost-dial.ts). */
 function buildLocalRunWsUrl(baseUrl) {
   const parsed = new URL(String(baseUrl || ''))
   const wsScheme = parsed.protocol === 'https:' ? 'wss' : 'ws'

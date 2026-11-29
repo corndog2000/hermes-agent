@@ -14,6 +14,31 @@ const VERSION_WAIT_MS = 1000
 
 let reading: Promise<string> | null = null
 
+// This machine's ToolHost device id while the ToolHost is enabled: the per-turn routing hint that lets a
+// gateway send this window's tool calls to this machine (honoured only for the account that registered it).
+let routingDeviceId: null | string = null
+const identityListeners = new Set<() => void>()
+
+/** Set (or withdraw, with null) the label's `device_id`; a change notifies `onClientIdentityChange` listeners. */
+export function setClientDeviceId(deviceId: null | string): void {
+  if (deviceId === routingDeviceId) {
+    return
+  }
+
+  routingDeviceId = deviceId
+
+  for (const listener of identityListeners) {
+    listener()
+  }
+}
+
+/** Called after each label change, so a live connection can re-send its hello. */
+export function onClientIdentityChange(listener: () => void): () => void {
+  identityListeners.add(listener)
+
+  return () => identityListeners.delete(listener)
+}
+
 function usable(candidate: unknown): candidate is string {
   return typeof candidate === 'string' && VERSION.test(candidate) && !NO_VERSION.has(candidate)
 }
@@ -43,14 +68,17 @@ function versionWithin(ms: number): Promise<string> {
 
 /**
  * Which client this window is, for the per-connection hello (`client.capabilities {client}`): the Electron
- * app or the same renderer behind the browser bridge. A label for attribution only; it grants nothing.
+ * app or the same renderer behind the browser bridge. A label for attribution, plus the ToolHost's
+ * `device_id` routing hint while one is set; it grants nothing by itself.
  */
 export async function desktopClientIdentity(): Promise<CanonicalClientIdentity> {
-  const client: CanonicalClientIdentity = isBrowserHostedDesktop()
+  const base: CanonicalClientIdentity = isBrowserHostedDesktop()
     ? { kind: 'webapp', name: 'hermes-webapp' }
     : { kind: 'desktop', name: 'hermes-desktop' }
 
   const version = await versionWithin(VERSION_WAIT_MS)
+  const client = version ? { ...base, version } : base
 
-  return version ? { ...client, version } : client
+  // Read after the version wait: the latest hint, not the one current when the hello began.
+  return routingDeviceId ? { ...client, device_id: routingDeviceId } : client
 }

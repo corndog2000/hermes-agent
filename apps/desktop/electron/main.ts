@@ -172,7 +172,6 @@ import {
   type ProfileRouteOptions,
   profileSshOverride,
   type RegistryBackendRequestScope,
-  remoteRequestMatchesBaseUrl,
   resolveAuthMode,
   resolveProfileApiRequest,
   resolveProfileBackendRoute,
@@ -600,7 +599,6 @@ import { registerTerminalIpc } from './terminal-ipc'
 import { looksBinary, PREVIEW_LANGUAGE_BY_EXT, registerTextPreviewIpc, TEXT_PREVIEW_MAX_BYTES } from './text-preview-ipc'
 import { applyTitleBarOverlay, isHexColor, nativeOverlayWidth, titleBarOverlayOptions } from './titlebar-overlay-width'
 import { createToolhostBoot } from './toolhost-boot'
-import { rewriteToolhostToken } from './toolhost-config'
 import { resolveToolhostDial } from './toolhost-dial'
 import {
   applyWindowsBackdrop,
@@ -1344,7 +1342,6 @@ const DESKTOP_UPDATE_CONFIG_PATH = path.join(app.getPath('userData'), 'updates.j
 const DESKTOP_WINDOW_STATE_PATH = path.join(app.getPath('userData'), 'window-state.json')
 const DESKTOP_BACKEND_OWNERSHIP_PATH = path.join(app.getPath('userData'), 'backend-ownership.json')
 const TOOLHOST_OWNERSHIP_PATH = path.join(app.getPath('userData'), 'toolhost-ownership.json')
-const TOOLHOST_TOKEN_PATH = path.join(app.getPath('userData'), 'toolhost-token.json')
 const DESKTOP_MANAGED_SSH_RECOVERY_PATH = path.join(app.getPath('userData'), 'managed-ssh-update-recovery.json')
 // active-profile.json records which Hermes profile the desktop launches its
 // local backend as. When set, startHermes() passes `hermes --profile <name>
@@ -7780,8 +7777,7 @@ function rewriteAllStoredSecrets(shouldRewrite: (secret: any) => boolean, reenco
     // Missing/corrupt native token store: nothing to rewrite.
   }
 
-  // ToolHost dial token (toolhost-config.ts).
-  return rewriteToolhostToken({ tokenFile: TOOLHOST_TOKEN_PATH, writeSecretFile: writeSecretFileAtomic }, shouldRewrite, reencode) || touched
+  return touched
 }
 
 /**
@@ -15866,11 +15862,11 @@ const toolhost = createToolhostBoot({
   isSourceRoot: isHermesSourceRoot,
   log: rememberLog,
   ownershipFile: TOOLHOST_OWNERSHIP_PATH,
-  resolveDial: persistedUrl =>
-    resolveToolhostDial(persistedUrl, {
+  rendererUrl: () => DEV_SERVER || pathToFileURL(resolveRendererIndex()).toString(),
+  resolveDial: () =>
+    resolveToolhostDial({
       localRunWsUrl: buildLocalRunWsUrl,
       log: rememberLog,
-      matchesBaseUrl: remoteRequestMatchesBaseUrl,
       mintWsTicket: mintGatewayWsTicket,
       nativeAccessToken: ensureNativeAccessToken,
       // Passive: an existing connection's baseUrl/headers only, never a spawn
@@ -15884,10 +15880,8 @@ const toolhost = createToolhostBoot({
       sanitizeHeader: sanitizeRemoteHeaderValue,
       sessionCookie: baseUrl => remoteSessionCookies.cookieHeaderFor(resolveOauthPartitionForUrl(baseUrl), baseUrl)
     }),
-  secrets: { decrypt: decryptDesktopSecret, encrypt: plain => encryptDesktopSecret(plain) },
   sourceRepoRoot: SOURCE_REPO_ROOT,
-  spawn,
-  tokenFile: TOOLHOST_TOKEN_PATH
+  spawn
 })
 
 // Save dialogs: the path picker (profile export) and /save's main-process write (save-text-file.ts).

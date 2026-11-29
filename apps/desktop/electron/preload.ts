@@ -472,9 +472,26 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
 
       return () => ipcRenderer.removeListener('hermes:toolhost:computer-use-event', listener)
     },
-    // P4 vault prompts: this machine's toolhost device id (the queue itself rides
-    // the app's plugin REST door; the id scopes it to prompts THIS window raised).
-    getDeviceId: () => ipcRenderer.invoke('hermes:toolhost:get-device-id')
+    // This machine's toolhost device id: the renderer labels its turns with it.
+    getDeviceId: () => ipcRenderer.invoke('hermes:toolhost:get-device-id'),
+    // The local prompt channel (electron/toolhost-prompts.ts): the child's
+    // questions arrive over its stdio, never through the gateway.
+    getPrompts: () => ipcRenderer.invoke('hermes:toolhost:get-prompts'),
+    answerPrompt: answer => ipcRenderer.invoke('hermes:toolhost:answer-prompt', answer),
+    onPrompt: callback => {
+      const listener = (_event, prompt) => callback(prompt)
+
+      ipcRenderer.on('hermes:toolhost:prompt', listener)
+
+      return () => ipcRenderer.removeListener('hermes:toolhost:prompt', listener)
+    },
+    onPromptWithdrawn: callback => {
+      const listener = (_event, withdrawn) => callback(withdrawn)
+
+      ipcRenderer.on('hermes:toolhost:prompt-withdrawn', listener)
+
+      return () => ipcRenderer.removeListener('hermes:toolhost:prompt-withdrawn', listener)
+    }
   },
   setDisableF12: blocked => ipcRenderer.send('hermes:devtools:disable-f12', blocked),
   setF12ShortcutActive: active => ipcRenderer.send('hermes:f12ShortcutActive', Boolean(active)),

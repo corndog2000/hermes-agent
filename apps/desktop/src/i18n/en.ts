@@ -1187,15 +1187,24 @@ export const en: Translations = {
         'The system tray is unavailable. Windows will minimize and close normally. Turn this off and on to retry.',
       toolhostTitle: 'Run agent tools on this machine',
       toolhostDesc:
-        'Runs a background Hermes tool host that connects to the gateway and executes agent tool calls (terminal, files, browser) on this computer. The gateway decides per session which device runs a tool; this machine is used when the gateway claims it.',
+        "Runs a background Hermes tool host that connects to your primary gateway and executes agent tool calls (terminal, files, browser) on this computer. A chat's tool calls run here only when the chat comes from this app on this machine and your account registered it.",
       toolhostUnconfigured: 'No Hermes Python runtime was found on this machine, so the tool host cannot start yet.',
-      toolhostWsUrlLabel: 'Gateway WebSocket URL',
-      toolhostTokenLabel: 'Token',
-      toolhostTokenPlaceholder: 'Plugin token from the gateway',
-      toolhostTokenSet: 'A token is saved on this machine.',
-      toolhostTokenUnset: 'No token saved.',
-      toolhostTokenReplacePlaceholder: 'Enter a new token to replace the saved one',
-      toolhostTokenClear: 'Clear token',
+      toolhostFollows: gateway => `Follows your primary connection: ${gateway}`,
+      toolhostFollowsNone: 'No primary connection to follow yet. Connect to a gateway first.',
+      toolhostConfirmLabel: 'Ask before running',
+      toolhostConfirmModes: {
+        dangerous: 'Only dangerous actions',
+        changes: 'Changes (Recommended)',
+        all: 'Every tool call'
+      },
+      toolhostConfirmModeDesc: {
+        dangerous: 'Asks only for dangerous commands, scripts and destructive computer-use actions.',
+        changes: 'Also asks before anything that changes this machine or reaches out from it.',
+        all: 'Also asks before reading files, listing processes and capturing the screen.'
+      },
+      toolhostConfirmAlways:
+        'Sensitive locations (SSH and cloud keys, browser profiles, startup items, Hermes secrets) always ask, one time only.',
+      toolhostConfirmLocal: 'Prompts are answered on this machine and never sent to the gateway.',
       toolhostStateRunning: pid =>
         pid === null
           ? 'Running — listening for tool calls from the gateway'
@@ -1292,7 +1301,10 @@ export const en: Translations = {
       saveAndFill: 'Save & fill',
       unlock: 'Unlock',
       submitCode: 'Use code',
-      answerFailed: 'Could not send your answer to the gateway'
+      allowOnce: 'Allow once',
+      allowSession: 'Allow for this chat',
+      deny: 'Deny',
+      answerFailed: 'Could not send your answer to the tool host'
     },
     hudModifier: {
       title: 'Tap to summon HUD',

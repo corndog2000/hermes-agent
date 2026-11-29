@@ -593,16 +593,33 @@ export class JsonRpcRequestChannel {
       })
       .catch(() => undefined)
 
-    if (this.announcedTo === transport) {
+    if (!transport || this.announcedTo === transport) {
       return
     }
 
     this.announcedTo = transport
-    // Which client this is, after server_requests and in a call of its own: an older backend refuses just
-    // this one, which is ignored. The host may still be reading its version, so it can follow other requests.
+    this.announceClientIdentity(transport)
+  }
+
+  /** Send this connection's client label (`client.capabilities {client}`) on `transport`; a host label of none sends nothing. */
+  private announceClientIdentity(transport: JsonRpcTransport): void {
+    // After server_requests and in a call of its own: an older backend refuses just this one, which is
+    // ignored. The host may still be reading its version, so it can follow other requests.
     void Promise.resolve(this.options.clientIdentity())
       .then(client => (client && this.transport === transport ? this.request('client.capabilities', { client }) : undefined))
       .catch(() => undefined)
+  }
+
+  /**
+   * The host's client label changed (e.g. a routing hint appeared or was withdrawn): re-send it on the live
+   * connection now. A connection not yet announced is left to its own first announcement.
+   */
+  reannounceClientIdentity(): void {
+    const transport = this.transport
+
+    if (transport && this.announcedTo === transport) {
+      this.announceClientIdentity(transport)
+    }
   }
 
   /**

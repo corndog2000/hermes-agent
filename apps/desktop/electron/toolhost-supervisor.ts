@@ -7,17 +7,18 @@
  * backend's stop convention (backend-child.ts: POSIX group SIGTERM, Windows
  * tree-kill, SIGKILL escalation) so the agent's shells and browsers the child
  * spawned die with it. The child dials the gateway itself over WS — Electron
- * never touches the socket, and there is no child IPC yet, so the supervisor's
- * own liveness ('starting' → 'running' after the child stays up 2s) is all the
- * renderer gets.
+ * never touches the socket. Its stdio is the local prompt channel
+ * (toolhost-prompts.ts): channel lines on stdout carry its questions, answers
+ * go back on stdin; every other line, stderr included, goes to the log.
  *
  * Dependency-free (no electron import): main injects spawn, the runtime
- * resolver, the child env, the tree-kill and the log sink.
+ * resolver, the child env, the prompt broker, the tree-kill and the log sink.
  */
 
 import { type ChildProcess, type SpawnOptions } from 'node:child_process'
 
 import { stopBackendChild, type StopBackendChildDeps, waitForBackendExit } from './backend-child'
+import type { ToolhostPromptBroker, ToolhostPromptSession } from './toolhost-prompts'
 import type { ToolhostRuntime } from './toolhost-runtime'
 import { hiddenWindowsChildOptions } from './windows-child-options'
 
@@ -30,6 +31,10 @@ export interface ToolhostStatus {
   attempts: number
   lastError: string | null
   nextRetryAt: number | null
+  /** This machine's persisted ToolHost device id, once known. */
+  deviceId: string | null
+  /** The host of the gateway the child follows; null with nowhere to dial. */
+  gateway: string | null
 }
 
 export interface ToolhostSupervisorDeps {
@@ -53,6 +58,8 @@ export interface ToolhostSupervisorDeps {
   setTimer?: (callback: () => void, ms: number) => NodeJS.Timeout
   clearTimer?: (timer: NodeJS.Timeout) => void
   onStatus?: (status: ToolhostStatus) => void
+  /** The local prompt channel; each spawn opens a session on it. */
+  prompts: ToolhostPromptBroker
 }
 
 export interface ToolhostSupervisor {
@@ -64,6 +71,8 @@ export interface ToolhostSupervisor {
   getStatus: () => ToolhostStatus
   /** Subscribes to state changes (the IPC layer broadcasts); returns unsubscribe. */
   onStatusChanged: (listener: (status: ToolhostStatus) => void) => () => void
+  /** Record the device id / followed gateway; publishes when either changes. */
+  setIdentity: (identity: Partial<Pick<ToolhostStatus, 'deviceId' | 'gateway'>>) => void
 }
 
 const BACKOFF_INITIAL_MS = 1_000
@@ -74,8 +83,12 @@ const ALIVE_RESET_MS = 60_000
 const RUNNING_AFTER_MS = 2_000
 const KILL_ESCALATION_MS = 5_000
 
-/** A WS ticket is single-use but live until consumed: keep it out of the log. */
-const redactTicket = (line: string): string => line.replace(/([?&]ticket=)[^&\s]+/g, '$1<redacted>')
+/** A longer unterminated stdout/stderr line is dropped rather than buffered. */
+const MAX_LINE_CHARS = 1 << 20
+
+/** The per-spawn channel nonce and a WS ticket are live secrets: keep them out of the log. */
+const redactLine = (line: string, nonce: string): string =>
+  line.split(nonce).join('<nonce>').replace(/(hermes-gateway-ticket\.)[^\s,'"]+/g, '$1<redacted>')
 
 export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): ToolhostSupervisor {
   const platform = deps.platform ?? process.platform
@@ -105,6 +118,9 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
   let generation = 0
   let startGeneration = -1
   let stopping = false
+  /** The running child's end of the prompt channel. */
+  let session: ToolhostPromptSession | null = null
+  const identity: Pick<ToolhostStatus, 'deviceId' | 'gateway'> = { deviceId: null, gateway: null }
 
   function state(): ToolhostState {
     if (!enabled) {
@@ -124,7 +140,9 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
 
   const status = (): ToolhostStatus => ({
     attempts,
+    deviceId: identity.deviceId,
     enabled,
+    gateway: identity.gateway,
     lastError,
     nextRetryAt,
     pid: child?.pid ?? null,
@@ -164,19 +182,57 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     }
   }
 
-  const streamLogs = (stream: NodeJS.ReadableStream | null): void => {
+  /** The child's channel is gone with it: withdraw the questions it raised. */
+  const closeSession = (): void => {
+    session?.close()
+    session = null
+  }
+
+  /** Whole lines, however the chunks split them. */
+  const streamLines = (stream: NodeJS.ReadableStream | null, onLine: (line: string) => void): void => {
     if (!stream) {
       return
     }
 
+    let carry = ''
+
     stream.setEncoding('utf8')
     stream.on('data', (chunk: string) => {
-      for (const line of String(chunk).split('\n')) {
-        if (line.trim()) {
-          deps.log(`[toolhost] ${redactTicket(line)}`)
-        }
+      const lines = (carry + String(chunk)).split('\n')
+
+      carry = lines.pop() ?? ''
+
+      if (carry.length > MAX_LINE_CHARS) {
+        deps.log('[toolhost] dropped an over-long output line')
+        carry = ''
+      }
+
+      for (const line of lines) {
+        onLine(line.replace(/\r$/, ''))
       }
     })
+    stream.on('end', () => {
+      if (carry) {
+        onLine(carry)
+        carry = ''
+      }
+    })
+  }
+
+  function attachStdio(next: ChildProcess, channel: ToolhostPromptSession): void {
+    const logLine = (line: string): void => {
+      if (line.trim()) {
+        deps.log(`[toolhost] ${redactLine(line, channel.nonce)}`)
+      }
+    }
+
+    next.stdin?.on('error', (error: Error) => deps.log(`[toolhost] prompt channel write failed: ${error.message}`))
+    streamLines(next.stdout ?? null, line => {
+      if (!channel.receive(line)) {
+        logLine(line)
+      }
+    })
+    streamLines(next.stderr ?? null, logLine)
   }
 
   function scheduleBackoff(): void {
@@ -199,6 +255,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     child = null
     stopPromise = null
     clearRunning()
+    closeSession()
 
     if (!enabled || stopping) {
       publish()
@@ -251,20 +308,34 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     lastError = null
     stopping = false
 
-    // The runtime's PYTHONPATH wins over an ambient one.
+    let target: ChildProcess | null = null
+
+    const channel = deps.prompts.open(line => {
+      const stdin = target?.stdin
+
+      if (stdin?.writable) {
+        stdin.write(line)
+      }
+    })
+
+    session = channel
+
+    // The runtime's PYTHONPATH wins over an ambient one; the channel nonce
+    // reaches this child alone.
     const next = deps.spawn(
       runtime.command,
       runtime.args,
       hiddenWindowsChildOptions(
         {
           detached: platform !== 'win32',
-          env: { ...deps.env, ...extra, ...runtime.env },
-          stdio: ['ignore', 'pipe', 'pipe']
+          env: { ...deps.env, ...extra, ...runtime.env, LOCALRUN_PROMPT_NONCE: channel.nonce },
+          stdio: ['pipe', 'pipe', 'pipe']
         },
         platform === 'win32'
       ) as SpawnOptions
     )
 
+    target = next
     child = next
     startedAt = now()
     next.on('error', (error: Error) => {
@@ -273,6 +344,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
       if (child === next) {
         child = null
         clearRunning()
+        closeSession()
         lastError = error.message
 
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -284,8 +356,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
       publish()
     })
     next.on('exit', onExit)
-    streamLogs(next.stdout ?? null)
-    streamLogs(next.stderr ?? null)
+    attachStdio(next, channel)
     runningTimer = setTimer(() => {
       runningTimer = null
       publish()
@@ -320,7 +391,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
       }
 
       if (extra === null) {
-        lastError = 'no gateway URL to dial: set one in Settings or connect to a gateway'
+        lastError = 'no gateway to follow: connect to a gateway first'
       } else {
         spawnChild(runtime, extra)
       }
@@ -402,6 +473,10 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     },
     restart,
     setEnabled,
+    setIdentity: next => {
+      Object.assign(identity, next)
+      publish()
+    },
     start,
     stop
   }

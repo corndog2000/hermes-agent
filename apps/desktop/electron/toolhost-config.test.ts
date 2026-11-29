@@ -7,88 +7,55 @@ import { describe, expect, it } from 'vitest'
 import {
   parseToolhostConfig,
   readToolhostConfig,
-  rewriteToolhostToken,
+  TOOLHOST_CONFIRM_KEY,
   TOOLHOST_ENABLED_KEY,
-  TOOLHOST_WS_URL_KEY,
   toolhostConfigPatchValues,
   type ToolhostConfigStore,
-  toolhostConfigWire,
   writeToolhostConfig
 } from './toolhost-config'
-
-/** The shape main's opted-out desktop-secret codec produces ({ encoding: 'plain' }). */
-const secrets = {
-  decrypt: (secret: unknown) =>
-    secret && typeof secret === 'object' && 'value' in secret ? String(secret.value) : '',
-  encrypt: (plain: string) => (plain ? { encoding: 'plain', value: plain } : null)
-}
 
 function freshStore(): ToolhostConfigStore {
   const dir = mkdtempSync(path.join(tmpdir(), 'toolhost-config-'))
 
-  return {
-    preferencesFile: path.join(dir, 'ui-preferences.json'),
-    secrets,
-    tokenFile: path.join(dir, 'toolhost-token.json'),
-    writeSecretFile: (file, contents) => writeFileSync(file, contents)
-  }
+  return { preferencesFile: path.join(dir, 'ui-preferences.json') }
 }
 
 describe('parseToolhostConfig', () => {
-  it('reads only the toolhost keys and treats missing values as off/empty', () => {
+  it('reads only the toolhost keys; missing or unknown values are off / changes', () => {
     expect(parseToolhostConfig({ [TOOLHOST_ENABLED_KEY]: '1', 'hermes.desktop.theme': 'dark' })).toEqual({
-      enabled: true,
-      wsUrl: ''
+      confirm: 'changes',
+      enabled: true
     })
-    expect(parseToolhostConfig({ [TOOLHOST_ENABLED_KEY]: '0' }).enabled).toBe(false)
+    expect(parseToolhostConfig({ [TOOLHOST_CONFIRM_KEY]: 'nothing', [TOOLHOST_ENABLED_KEY]: '0' })).toEqual({
+      confirm: 'changes',
+      enabled: false
+    })
+    expect(parseToolhostConfig({ [TOOLHOST_CONFIRM_KEY]: 'all' }).confirm).toBe('all')
   })
 
-  it('serializes only the keys a patch carries and never the token', () => {
-    expect(toolhostConfigPatchValues({ enabled: true, token: 't', wsUrl: 'wss://x/ws' })).toEqual({
-      [TOOLHOST_ENABLED_KEY]: '1',
-      [TOOLHOST_WS_URL_KEY]: 'wss://x/ws'
+  it('serializes only the keys a patch carries', () => {
+    expect(toolhostConfigPatchValues({ confirm: 'dangerous', enabled: true })).toEqual({
+      [TOOLHOST_CONFIRM_KEY]: 'dangerous',
+      [TOOLHOST_ENABLED_KEY]: '1'
     })
     expect(toolhostConfigPatchValues({})).toEqual({})
   })
 })
 
 describe('readToolhostConfig / writeToolhostConfig', () => {
-  it('reads an absent store as disabled with empty config', () => {
-    expect(readToolhostConfig(freshStore())).toEqual({ enabled: false, token: '', wsUrl: '' })
+  it('reads an absent store as disabled with the default policy', () => {
+    expect(readToolhostConfig(freshStore())).toEqual({ confirm: 'changes', enabled: false })
   })
 
-  it('keeps the token out of the shared ui-preferences document', async () => {
+  it('merges into the shared ui-preferences document and keeps unrelated keys', async () => {
     const store = freshStore()
 
     mkdirSync(path.dirname(store.preferencesFile), { recursive: true })
     writeFileSync(store.preferencesFile, JSON.stringify({ version: 1, generation: 'g', revision: 3, values: { keep: 'me' } }), 'utf8')
 
-    const next = await writeToolhostConfig(store, { enabled: true, token: 'sekret', wsUrl: 'wss://g/api/plugins/local-run/ws' })
-
-    expect(next).toEqual({ enabled: true, token: 'sekret', wsUrl: 'wss://g/api/plugins/local-run/ws' })
-    expect(readFileSync(store.preferencesFile, 'utf8')).not.toContain('sekret')
+    expect(await writeToolhostConfig(store, { enabled: true })).toEqual({ confirm: 'changes', enabled: true })
+    expect(await writeToolhostConfig(store, { confirm: 'all' })).toEqual({ confirm: 'all', enabled: true })
     expect(JSON.parse(readFileSync(store.preferencesFile, 'utf8')).values.keep).toBe('me')
-    expect(readToolhostConfig(store)).toEqual(next)
-    expect(toolhostConfigWire(next)).toEqual({ enabled: true, tokenSet: true, wsUrl: 'wss://g/api/plugins/local-run/ws' })
-  })
-
-  it('keeps the token when a patch omits it and clears it on the empty string', async () => {
-    const store = freshStore()
-
-    await writeToolhostConfig(store, { token: 'a' })
-    expect((await writeToolhostConfig(store, { wsUrl: 'wss://g/ws' })).token).toBe('a')
-    expect((await writeToolhostConfig(store, { token: '' })).token).toBe('')
-  })
-
-  it('re-encodes the stored token through the secret-storage rewrite', async () => {
-    const store = freshStore()
-
-    await writeToolhostConfig(store, { token: 'a' })
-
-    const needsRewrite = (secret: unknown) => Boolean(secret && typeof secret === 'object' && 'encoding' in secret && secret.encoding === 'plain')
-
-    expect(rewriteToolhostToken(store, needsRewrite, () => ({ encoding: 'sealed', value: 'a' }))).toBe(true)
-    expect(rewriteToolhostToken(store, needsRewrite, () => null)).toBe(false)
-    expect(JSON.parse(readFileSync(store.tokenFile, 'utf8')).token).toEqual({ encoding: 'sealed', value: 'a' })
+    expect(readToolhostConfig(store)).toEqual({ confirm: 'all', enabled: true })
   })
 })

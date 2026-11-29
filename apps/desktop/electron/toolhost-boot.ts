@@ -5,16 +5,19 @@
  * tool runner). Electron owns this child's lifecycle outright (no
  * launchd/service unit): the child dials the gateway's local-run plugin over WS
  * itself; the app only spawns, restarts with backoff, and stops it on quit.
- * The toggle and dial URL live in the machine ui-preferences store, the token
- * in its own secret file (toolhost-config.ts). The LOCALRUN_* contract is
- * evaluated per spawn and handed to the ToolHost child alone. LOCALRUN_DEVICE_ID
- * is deliberately unset — the toolhost persists its own id.
+ * The toggle and the confirm policy live in the machine ui-preferences store
+ * (toolhost-config.ts); the dial URL and its credentials always come from the
+ * primary connection (toolhost-dial.ts). The LOCALRUN_* contract is evaluated
+ * per spawn and handed to the ToolHost child alone. LOCALRUN_DEVICE_ID is
+ * deliberately unset — the toolhost persists its own id. The child's prompts
+ * ride its stdio to this process (toolhost-prompts.ts), never the gateway.
  *
  * main.ts supplies the machine facts it owns (env, the log sink, spawn, the
- * Hermes-home/source-root ladder, the dial derivation, the tree-kill, ipcMain)
- * and keeps the lifecycle calls: the boot toggle, the gateway-follow hooks and
- * the quit teardown, which must join main's bounded group. Same
- * dependency-injected shape as toolhost-supervisor.ts / browser-deps.ts.
+ * Hermes-home/source-root ladder, the dial derivation, the tree-kill, ipcMain,
+ * the renderer URL) and keeps the lifecycle calls: the boot toggle, the
+ * gateway-follow hooks and the quit teardown, which must join main's bounded
+ * group. Same dependency-injected shape as toolhost-supervisor.ts /
+ * browser-deps.ts.
  */
 
 import { type ChildProcess, type SpawnOptions } from 'node:child_process'
@@ -27,10 +30,11 @@ import { buildDesktopBackendEnv } from './backend-env'
 import { type BrowserDepsManager, createBrowserDepsManager } from './browser-deps'
 import { writeSecretFileAtomic } from './hardening'
 import { type ComputerUseManager, createComputerUseManager } from './toolhost-computer-use'
-import { readToolhostConfig, type ToolhostConfig, type ToolhostConfigStore, type ToolhostSecretCodec } from './toolhost-config'
+import { DEFAULT_TOOLHOST_CONFIRM, readToolhostConfig, type ToolhostConfig, type ToolhostConfigStore } from './toolhost-config'
 import type { ToolhostDial } from './toolhost-dial'
-import { registerToolhostIpc } from './toolhost-ipc'
+import { readToolhostDeviceId, registerToolhostIpc } from './toolhost-ipc'
 import { createToolhostOwnership } from './toolhost-ownership'
+import { createToolhostPromptBroker } from './toolhost-prompts'
 import { resolveToolhostRuntime } from './toolhost-runtime'
 import { createToolhostSupervisor, type ToolhostSupervisor } from './toolhost-supervisor'
 import { uiPreferencesPath, uiPreferencesRoot } from './ui-preferences'
@@ -46,9 +50,6 @@ export interface ToolhostBootDeps {
    *  the child gets it as HERMES_HOME so its `local-run/device_id` is the one
    *  Desktop reads. */
   hermesHome: string
-  /** The token's secret file (userData) and main's desktop-secret codec. */
-  tokenFile: string
-  secrets: ToolhostSecretCodec
   /** The crash-safe ownership record (toolhost-ownership.ts), in userData. */
   ownershipFile: string
   /** main's source probe: a root that holds a real Hermes checkout. */
@@ -66,9 +67,11 @@ export interface ToolhostBootDeps {
   forceKillProcessTree: (pid: number) => void
   /** main's ipc registry; the settings IPC (toolhost-ipc.ts) registers here. */
   ipcMain: IpcMainHandleLike
-  /** Per-spawn dial URL + handshake headers (toolhost-dial.ts) for the
-   *  persisted URL, or the primary connection's endpoint when none is set. */
-  resolveDial?: (persistedUrl: string) => Promise<ToolhostDial>
+  /** The app renderer's URL: the toolhost IPC answers only its main frame. */
+  rendererUrl: () => string
+  /** Per-spawn dial URL + credentials (toolhost-dial.ts) of the primary
+   *  connection; null with nothing to follow, throws when it is refused. */
+  resolveDial: () => Promise<ToolhostDial | null>
   /** Injectable for tests; backend-claim.ts's probe by default. */
   processStartMarker?: (pid: number) => Promise<string>
 }
@@ -83,13 +86,12 @@ export interface ToolhostBoot {
   /** Fresh LOCALRUN_* bridge values for the next spawn; null when there is
    *  nowhere to dial. */
   toolhostEnv: () => Promise<Record<string, string> | null>
-  /** Read the settings (a failed read logs and reports an off, empty config). */
+  /** Read the settings (a failed read logs and reports an off, default config). */
   readConfig: () => ToolhostConfig
   /** Boot step: start the child only when the toggle is on. */
   startIfPersistedEnabled: () => void
-  /** The auto-followed gateway changed (primary switch, sign-out): a child
-   *  following it re-dials with fresh credentials. A persisted URL pins the
-   *  child, so it stays. */
+  /** The followed gateway changed (primary switch, sign-out): the child
+   *  re-dials with fresh credentials. */
   refollowGateway: () => Promise<void>
   /** A gateway came up (the primary backend is ready): a child that settled at
    *  'unconfigured' with nowhere to dial tries again. */
@@ -97,12 +99,8 @@ export interface ToolhostBoot {
 }
 
 export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
-  const store: ToolhostConfigStore = {
-    preferencesFile: uiPreferencesPath(uiPreferencesRoot(deps.hermesHome)),
-    secrets: deps.secrets,
-    tokenFile: deps.tokenFile,
-    writeSecretFile: writeSecretFileAtomic
-  }
+  const store: ToolhostConfigStore = { preferencesFile: uiPreferencesPath(uiPreferencesRoot(deps.hermesHome)) }
+  const deviceDir = path.join(deps.hermesHome, 'local-run')
 
   const readConfig = (): ToolhostConfig => {
     try {
@@ -110,11 +108,9 @@ export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
     } catch (error) {
       deps.log(`[toolhost] preferences read failed: ${error instanceof Error ? error.message : String(error)}`)
 
-      return { enabled: false, token: '', wsUrl: '' }
+      return { confirm: DEFAULT_TOOLHOST_CONFIRM, enabled: false }
     }
   }
-
-  const resolveDial = deps.resolveDial ?? (async (url: string): Promise<ToolhostDial> => ({ headers: {}, url }))
 
   /** LOCALRUN_* values evaluated fresh for every spawn and handed to the child
    *  alone. The ToolHost runs the agent's shells, so it pops the credential
@@ -122,17 +118,28 @@ export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
    *  SECRET_ENV_KEYS); none of them is ever published on process.env. */
   const toolhostEnv = async (): Promise<Record<string, string> | null> => {
     const config = readConfig()
-    const dial = await resolveDial(config.wsUrl)
+    let dial: ToolhostDial | null
 
-    if (!dial.url) {
+    try {
+      dial = await deps.resolveDial()
+    } catch (error) {
+      supervisor.setIdentity({ gateway: null })
+
+      throw error
+    }
+
+    supervisor.setIdentity({ gateway: dial?.gateway ?? null })
+
+    if (!dial) {
       return null
     }
 
     return {
+      LOCALRUN_CONFIRM: config.confirm,
       LOCALRUN_DEVICE_NAME: os.hostname(),
-      LOCALRUN_TOKEN: config.token,
       LOCALRUN_WS_HEADERS: JSON.stringify(dial.headers),
-      LOCALRUN_WS_URL: dial.url
+      LOCALRUN_WS_URL: dial.url,
+      ...(dial.ticket ? { LOCALRUN_WS_TICKET: dial.ticket } : {})
     }
   }
 
@@ -190,10 +197,13 @@ export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
     return resolveToolhostRuntime({ env: deps.env, sourceRoots })
   }
 
+  const prompts = createToolhostPromptBroker({ log: deps.log })
+
   const supervisor = createToolhostSupervisor({
     env: childEnv,
     forceKillProcessTree: deps.forceKillProcessTree,
     log: deps.log,
+    prompts,
     resolveRuntime,
     spawn: (command, args, options) => {
       const child = deps.spawn(command, args, options)
@@ -205,10 +215,21 @@ export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
     toolhostEnv
   })
 
+  // The renderer labels its turns with the device id, so the status carries
+  // it: known from a previous run at boot, or written by the first child.
+  const refreshDeviceId = async (): Promise<void> => {
+    supervisor.setIdentity({ deviceId: await readToolhostDeviceId(deviceDir) })
+  }
+
+  void refreshDeviceId()
+  supervisor.onStatusChanged(status => {
+    if (status.state === 'running') {
+      void refreshDeviceId()
+    }
+  })
+
   // P4: the browser-dependency probe (checks/installs Chromium via pm in the
-  // toolhost's own runtime). The vault-prompt queue rides the renderer's plugin
-  // REST door (src/store/toolhost.ts); main only answers which device id this
-  // machine's toolhost persists.
+  // toolhost's own runtime).
   const browserDeps = createBrowserDepsManager({ env: childEnv, log: deps.log, resolveRuntime, spawn: deps.spawn })
 
   // P5: the Computer-Use probe (checks/installs cua-driver via pm in the
@@ -216,13 +237,15 @@ export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
   const computerUse = createComputerUseManager({ env: childEnv, log: deps.log, resolveRuntime, spawn: deps.spawn })
 
   registerToolhostIpc({
-    // A URL/token change must reach the child: it read its env at spawn.
+    // A confirm-policy change must reach the child: it read its env at spawn.
     afterConfigSaved: () => supervisor.restart(),
     browserDeps,
     computerUse,
     config: store,
-    deviceDir: path.join(deps.hermesHome, 'local-run'),
     ipcMain: deps.ipcMain,
+    prompts,
+    readDeviceId: () => readToolhostDeviceId(deviceDir),
+    rendererUrl: deps.rendererUrl,
     supervisor
   })
 
@@ -230,11 +253,7 @@ export function createToolhostBoot(deps: ToolhostBootDeps): ToolhostBoot {
     browserDeps,
     computerUse,
     readConfig,
-    refollowGateway: async () => {
-      if (!readConfig().wsUrl) {
-        await supervisor.restart()
-      }
-    },
+    refollowGateway: () => supervisor.restart(),
     retryDial: () => {
       if (supervisor.getStatus().state === 'unconfigured') {
         void supervisor.restart()

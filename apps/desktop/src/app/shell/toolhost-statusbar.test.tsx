@@ -5,7 +5,16 @@ import { $toolhostStatus } from '@/store/toolhost'
 
 import { useToolhostStatusbarItem } from './toolhost-statusbar'
 
-const BASE = { attempts: 0, enabled: true, lastError: null, nextRetryAt: null, pid: null, state: 'stopped' as const }
+const BASE = {
+  attempts: 0,
+  deviceId: null,
+  enabled: true,
+  gateway: null,
+  lastError: null,
+  nextRetryAt: null,
+  pid: null,
+  state: 'stopped' as const
+}
 
 afterEach(() => {
   $toolhostStatus.set(null)

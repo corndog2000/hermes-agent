@@ -993,13 +993,13 @@ export interface Translations extends NoticeTranslations {
       toolhostTitle: string
       toolhostDesc: string
       toolhostUnconfigured: string
-      toolhostWsUrlLabel: string
-      toolhostTokenLabel: string
-      toolhostTokenPlaceholder: string
-      toolhostTokenSet: string
-      toolhostTokenUnset: string
-      toolhostTokenReplacePlaceholder: string
-      toolhostTokenClear: string
+      toolhostFollows: (gateway: string) => string
+      toolhostFollowsNone: string
+      toolhostConfirmLabel: string
+      toolhostConfirmModes: Record<'all' | 'changes' | 'dangerous', string>
+      toolhostConfirmModeDesc: Record<'all' | 'changes' | 'dangerous', string>
+      toolhostConfirmAlways: string
+      toolhostConfirmLocal: string
       /** pid is null while the supervisor has not reported it yet. */
       toolhostStateRunning: (pid: null | number) => string
       toolhostStateStarting: string
@@ -1079,6 +1079,9 @@ export interface Translations extends NoticeTranslations {
       saveAndFill: string
       unlock: string
       submitCode: string
+      allowOnce: string
+      allowSession: string
+      deny: string
       answerFailed: string
     }
     hudModifier: {

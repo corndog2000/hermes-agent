@@ -36,7 +36,6 @@ import { resetSessionPinMirror } from '@/store/session-pin-sync'
 import { clearAllSessionStates } from '@/store/session-states'
 import { reloadOpenStarmapGraph, resetStarmapGraph } from '@/store/starmap'
 import { clearAllSessionTodos } from '@/store/todos'
-import { wipeToolhostPromptsForGatewaySwitch } from '@/store/toolhost'
 import { clearTranscriptTailPaging } from '@/store/transcript-tail'
 import { clearTranscriptTails } from '@/store/transcript-tail-cache'
 
@@ -259,9 +258,6 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // Structured goal/loop/heartbeat entries are keyed by runtime id, which the
   // next backend re-mints, so a full wipe is exact (and stale-response-safe).
   clearAllSessionControl()
-  // A ToolHost prompt (vault password, 2FA code) belongs to the gateway that
-  // asked; it must not stay on screen, or be answered, once that gateway is gone.
-  wipeToolhostPromptsForGatewaySwitch()
   resetLiveRuntimeTracking()
   resetLiveSync()
   $unreadFinishedSessionIds.set([])

@@ -12,6 +12,7 @@ import type { KeepAwakeMode } from '../electron/power-save'
 import type { PresenceSnapshot } from '../electron/presence'
 import type { ComputerUseEvent, ComputerUseReport } from '../electron/toolhost-computer-use'
 import type { ToolhostConfigPatch, ToolhostConfigWire } from '../electron/toolhost-config'
+import type { ToolhostPrompt } from '../electron/toolhost-prompts'
 import type { ToolhostStatus } from '../electron/toolhost-supervisor'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
 import type { UpdateRunReport } from '../electron/updater/update-metrics'
@@ -454,12 +455,11 @@ declare global {
         onChanged: (callback: (status: { enabled: boolean; available: boolean }) => void) => () => void
       }
       /** The machine's ToolHost supervisor (electron/toolhost-supervisor.ts):
-       *  status, the enable toggle, and the gateway WS URL / token fields
-       *  (the token itself never crosses: `tokenSet` reports whether one is
-       *  stored, and a patch's omitted token keeps it, `''` clears it).
-       *  Plus P4: the browser-dependency probe (electron/browser-deps.ts) and
-       *  the vault-prompt watcher (electron/toolhost-prompts.ts); plus P5: the
-       *  Computer-Use probe (electron/toolhost-computer-use.ts). */
+       *  status (with the device id and followed gateway), the enable toggle
+       *  and the confirm policy. Plus P4: the browser-dependency probe
+       *  (electron/browser-deps.ts) and the local prompt channel
+       *  (electron/toolhost-prompts.ts); plus P5: the Computer-Use probe
+       *  (electron/toolhost-computer-use.ts). */
       toolhost?: {
         getConfig: () => Promise<ToolhostConfigWire>
         getStatus: () => Promise<ToolhostStatus>
@@ -474,6 +474,10 @@ declare global {
         computerUseGrant: () => Promise<ComputerUseReport>
         onComputerUseEvent: (callback: (event: ComputerUseEvent) => void) => () => void
         getDeviceId: () => Promise<string | null>
+        getPrompts: () => Promise<ToolhostPrompt[]>
+        answerPrompt: (answer: { id: string; value: unknown }) => Promise<void>
+        onPrompt: (callback: (prompt: ToolhostPrompt) => void) => () => void
+        onPromptWithdrawn: (callback: (withdrawn: { id: string }) => void) => () => void
       }
       setDisableF12?: (blocked: boolean) => void
       setF12ShortcutActive?: (active: boolean) => void

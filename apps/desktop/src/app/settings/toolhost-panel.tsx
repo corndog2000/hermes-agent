@@ -1,11 +1,11 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { ErrorBanner } from '@/components/ui/error-state'
-import { Input } from '@/components/ui/input'
 import { LogView } from '@/components/ui/log-view'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { type Translations, useI18n } from '@/i18n'
 import { notifyError } from '@/store/notifications'
 import {
@@ -30,7 +30,7 @@ import {
 } from '@/store/toolhost'
 
 import type { ComputerUseCheck, ComputerUseEvent, ComputerUseReport } from '../../../electron/toolhost-computer-use'
-import type { ToolhostConfigPatch } from '../../../electron/toolhost-config'
+import type { ToolhostConfigPatch, ToolhostConfirmMode } from '../../../electron/toolhost-config'
 import type { ToolhostStatus } from '../../../electron/toolhost-supervisor'
 
 import { ToggleRow } from './primitives'
@@ -74,7 +74,6 @@ export function ToolhostPanel() {
   }
 
   const unconfigured = status?.state === 'unconfigured'
-  const tokenSet = config?.tokenSet === true
 
   return (
     <>
@@ -92,33 +91,13 @@ export function ToolhostPanel() {
           </div>
           <BrowserDepsSection />
           <ComputerUseSection />
-          <label className="grid gap-1.5">
-            <span className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">
-              {c.toolhostWsUrlLabel}
-            </span>
-            <ToolhostField
-              onCommit={wsUrl => void saveField({ wsUrl })}
-              placeholder="wss://gateway.example/api/plugins/local-run/ws"
-              seed={config?.wsUrl ?? ''}
-            />
-          </label>
-          <label className="grid gap-1.5">
-            <span className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">
-              {c.toolhostTokenLabel}
-            </span>
-            <ToolhostTokenField
-              onCommit={token => void saveField({ token })}
-              placeholder={tokenSet ? c.toolhostTokenReplacePlaceholder : c.toolhostTokenPlaceholder}
-            />
-          </label>
-          <div className="flex items-center gap-2 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-            {tokenSet ? c.toolhostTokenSet : c.toolhostTokenUnset}
-            {tokenSet && (
-              <Button onClick={() => void saveField({ token: '' })} size="sm" variant="outline">
-                {c.toolhostTokenClear}
-              </Button>
-            )}
+          <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+            {status.gateway ? c.toolhostFollows(status.gateway) : c.toolhostFollowsNone}
           </div>
+          <ConfirmModeField
+            onChange={confirm => void saveField({ confirm })}
+            value={config?.confirm ?? 'changes'}
+          />
         </div>
       )}
     </>
@@ -129,61 +108,36 @@ function reasonText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
-/** Save-on-blur text field seeded from the store; re-seeds when the store value
- *  changes underneath (another window wrote it). */
-function ToolhostField({
-  onCommit,
-  placeholder,
-  seed,
-  type = 'text'
-}: {
-  onCommit: (value: string) => void
-  placeholder?: string
-  seed: string
-  type?: 'password' | 'text'
-}) {
-  const [value, setValue] = useState(seed)
-  const lastSeed = useRef(seed)
+const CONFIRM_MODES: readonly ToolhostConfirmMode[] = ['dangerous', 'changes', 'all']
 
-  if (seed !== lastSeed.current) {
-    lastSeed.current = seed
-    setValue(seed)
-  }
+/** Which tool calls this machine asks about before running them. Prompts are answered here and never
+ *  sent to the gateway; dangerous actions and sensitive paths always ask, whatever the mode. */
+function ConfirmModeField({ onChange, value }: { onChange: (mode: ToolhostConfirmMode) => void; value: ToolhostConfirmMode }) {
+  const { t } = useI18n()
+  const c = t.settings.config
+  const caption = 'text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)'
 
   return (
-    <Input
-      onBlur={() => {
-        if (value !== seed) {
-          onCommit(value)
-        }
-      }}
-      onChange={event => setValue(event.target.value)}
-      placeholder={placeholder}
-      type={type}
-      value={value}
-    />
-  )
-}
-
-/** The token is write-only: main never shares it with the renderer, so the
- *  field starts empty and a non-empty entry replaces the stored token on blur. */
-function ToolhostTokenField({ onCommit, placeholder }: { onCommit: (token: string) => void; placeholder: string }) {
-  const [value, setValue] = useState('')
-
-  return (
-    <Input
-      autoComplete="off"
-      onBlur={() => {
-        if (value) {
-          onCommit(value)
-          setValue('')
-        }
-      }}
-      onChange={event => setValue(event.target.value)}
-      placeholder={placeholder}
-      type="password"
-      value={value}
-    />
+    <div className="grid gap-1.5">
+      <span className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">
+        {c.toolhostConfirmLabel}
+      </span>
+      <Select onValueChange={mode => onChange(mode as ToolhostConfirmMode)} value={value}>
+        <SelectTrigger aria-label={c.toolhostConfirmLabel} className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {CONFIRM_MODES.map(mode => (
+            <SelectItem key={mode} value={mode}>
+              {c.toolhostConfirmModes[mode]}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <div className={caption}>{c.toolhostConfirmModeDesc[value]}</div>
+      <div className={caption}>{c.toolhostConfirmAlways}</div>
+      <div className={caption}>{c.toolhostConfirmLocal}</div>
+    </div>
   )
 }
 

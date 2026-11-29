@@ -1,199 +1,117 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-interface ApiRequest {
-  body?: unknown
-  connectionId?: string
-  method?: string
-  path: string
-  profile?: string
+interface Prompt {
+  id: string
+  kind: string
+  title?: string
 }
 
-type Deferred<T> = PromiseWithResolvers<T>
+interface Status {
+  deviceId: null | string
+  enabled: boolean
+  state: string
+}
 
-const RUNNING = { attempts: 0, enabled: true, lastError: null, nextRetryAt: null, pid: 7, state: 'running' as const }
-const STOPPED = { ...RUNNING, pid: null, state: 'stopped' as const }
+const status = (patch: Partial<Status> = {}): Status => ({ deviceId: 'dev-a', enabled: true, state: 'running', ...patch })
 
-const row = (promptId: string, deviceId = 'dev-a') => ({ age_secs: 0, device_id: deviceId, kind: 'secret', prompt_id: promptId })
-
-let hidden = false
-Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
-
-let deviceId: null | string = 'dev-a'
-let polls: Deferred<{ prompts: unknown[] }>[] = []
-let answers: ApiRequest[] = []
-let answerResult: () => Promise<unknown> = async () => ({ ok: true })
-let pollRequests: ApiRequest[] = []
-let stopLoaded: () => void = () => undefined
-
-const api = vi.fn((request: ApiRequest) => {
-  if (request.path === '/api/plugins/local-run/prompts/answer') {
-    answers.push(request)
-
-    return answerResult()
-  }
-
-  pollRequests.push(request)
-  const poll = Promise.withResolvers<{ prompts: unknown[] }>()
-  polls.push(poll)
-
-  return poll.promise
-})
+let pushPrompt: (prompt: Prompt) => void = () => undefined
+let pushWithdrawn: (event: { id: string }) => void = () => undefined
+let pushStatus: (status: Status) => void = () => undefined
 
 // The store reads the preload bridge and subscribes once at module load, so each
 // test imports a fresh copy after installing its own bridge.
-async function load() {
+async function load(pending: Prompt[] = []) {
   vi.resetModules()
+
+  const answerPrompt = vi.fn(async (_answer: { id: string; value: unknown }) => undefined)
+
   ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
-    api,
     toolhost: {
+      answerPrompt,
       getConfig: () => Promise.withResolvers().promise,
-      getDeviceId: async () => deviceId,
+      getPrompts: async () => pending,
       getStatus: () => Promise.withResolvers().promise,
       onBrowserProgress: () => () => undefined,
       onComputerUseEvent: () => () => undefined,
-      onStatus: () => () => undefined
+      onPrompt: (callback: typeof pushPrompt) => {
+        pushPrompt = callback
+
+        return () => undefined
+      },
+      onPromptWithdrawn: (callback: typeof pushWithdrawn) => {
+        pushWithdrawn = callback
+
+        return () => undefined
+      },
+      onStatus: (callback: typeof pushStatus) => {
+        pushStatus = callback
+
+        return () => undefined
+      }
     }
   }
 
   const store = await import('./toolhost')
-  const client = await import('@/api/client')
+  const identity = await import('@/lib/client-identity')
   store.connectToolhost()
-  stopLoaded = () => store.$toolhostStatus.set(null)
+  await Promise.resolve()
+  await Promise.resolve()
 
-  return { client, store }
+  return { answerPrompt, identity, store }
 }
 
-// One macrotask: lets a poll's chained awaits (device id, REST, apply) settle.
-const flush = () => new Promise(resolve => setTimeout(resolve, 0))
-
-function showWindow() {
-  hidden = false
-  document.dispatchEvent(new Event('visibilitychange'))
-}
+const ids = (prompts: Prompt[]) => prompts.map(prompt => prompt.id)
 
 afterEach(() => {
-  // A stopped store ignores the visibility events later tests dispatch.
-  stopLoaded()
-  hidden = false
-  deviceId = 'dev-a'
-  polls = []
-  answers = []
-  pollRequests = []
-  answerResult = async () => ({ ok: true })
-  api.mockClear()
-  delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+  delete (window as { hermesDesktop?: unknown }).hermesDesktop
 })
 
 describe('ToolHost prompt queue', () => {
-  it('polls only while the ToolHost runs, and a poll that lands after stop does not repopulate the queue', async () => {
-    const { store } = await load()
+  it('queues prompts pending at startup and pushed later, once each, and drops withdrawn ones', async () => {
+    const { store } = await load([{ id: 'p1', kind: 'secret' }])
 
-    store.$toolhostStatus.set({ ...RUNNING, state: 'starting' })
-    await flush()
-    expect(polls).toHaveLength(0)
+    expect(ids(store.$toolhostPrompts.get())).toEqual(['p1'])
 
-    store.$toolhostStatus.set(RUNNING)
-    await vi.waitFor(() => expect(polls).toHaveLength(1))
+    pushPrompt({ id: 'p2', kind: 'confirm' })
+    pushPrompt({ id: 'p2', kind: 'confirm' })
+    expect(ids(store.$toolhostPrompts.get())).toEqual(['p1', 'p2'])
 
-    store.$toolhostStatus.set(STOPPED)
-    polls[0].resolve({ prompts: [row('p1')] })
-    await flush()
-
-    expect(store.$toolhostPrompts.get()).toEqual([])
+    pushWithdrawn({ id: 'p1' })
+    pushWithdrawn({ id: 'gone' })
+    expect(ids(store.$toolhostPrompts.get())).toEqual(['p2'])
   })
 
-  it('does not resurrect an answered prompt from a poll that was in flight during the answer', async () => {
-    const { store } = await load()
+  it('answers over the local bridge and closes the prompt at once', async () => {
+    const { answerPrompt, store } = await load()
 
-    store.$toolhostStatus.set(RUNNING)
-    await vi.waitFor(() => expect(polls).toHaveLength(1))
-    polls[0].resolve({ prompts: [row('p1')] })
-    await vi.waitFor(() => expect(store.$toolhostPrompts.get().map(p => p.prompt_id)).toEqual(['p1']))
-
-    showWindow()
-    await vi.waitFor(() => expect(polls).toHaveLength(2))
-    await store.answerToolhostPrompt('p1', 'hunter2')
-    polls[1].resolve({ prompts: [row('p1')] })
-    await flush()
-    expect(store.$toolhostPrompts.get()).toEqual([])
-
-    // The gateway still lists it on the next poll (POST not processed yet): still hidden.
-    showWindow()
-    await vi.waitFor(() => expect(polls).toHaveLength(3))
-    polls[2].resolve({ prompts: [row('p1'), row('p2')] })
-    await vi.waitFor(() => expect(store.$toolhostPrompts.get().map(p => p.prompt_id)).toEqual(['p2']))
-  })
-
-  it('answers through the scope the prompt came from, and wipes the queue when the scope changes', async () => {
-    const { client, store } = await load()
-
-    client.setApiRequestConnection('conn-a')
-    store.$toolhostStatus.set(RUNNING)
-    await vi.waitFor(() => expect(polls).toHaveLength(1))
-    expect(pollRequests[0].connectionId).toBe('conn-a')
-    polls[0].resolve({ prompts: [row('p1'), row('p2')] })
-    await vi.waitFor(() => expect(store.$toolhostPrompts.get()).toHaveLength(2))
-
-    await store.answerToolhostPrompt('p1', 'code')
-    expect(answers).toEqual([
-      expect.objectContaining({ body: { prompt_id: 'p1', value: 'code' }, connectionId: 'conn-a', method: 'POST' })
-    ])
-
-    client.setApiRequestConnection('conn-b')
-    expect(store.$toolhostPrompts.get()).toEqual([])
-
-    // A late answer for the old gateway's prompt goes nowhere.
-    await store.answerToolhostPrompt('p2', 'secret')
-    expect(answers).toHaveLength(1)
-  })
-
-  it("shows only this device's prompts, and none while the device id is unknown", async () => {
-    deviceId = null
-    const { store } = await load()
-
-    store.$toolhostStatus.set(RUNNING)
-    await vi.waitFor(() => expect(polls).toHaveLength(1))
-    polls[0].resolve({ prompts: [row('p1', 'dev-a'), row('p2', 'dev-b')] })
-    await flush()
-    expect(store.$toolhostPrompts.get()).toEqual([])
-
-    deviceId = 'dev-a'
-    showWindow()
-    await vi.waitFor(() => expect(polls).toHaveLength(2))
-    polls[1].resolve({ prompts: [row('p1', 'dev-a'), row('p2', 'dev-b')] })
-    await vi.waitFor(() => expect(store.$toolhostPrompts.get().map(p => p.prompt_id)).toEqual(['p1']))
-  })
-
-  it('stops polling a scope whose gateway lacks the plugin, and pauses while the window is hidden', async () => {
-    const { store } = await load()
-
-    hidden = true
-    store.$toolhostStatus.set(RUNNING)
-    await flush()
-    expect(polls).toHaveLength(0)
-
-    showWindow()
-    await vi.waitFor(() => expect(polls).toHaveLength(1))
-    polls[0].reject(new Error('404: {"detail":"Not Found"}'))
-    await flush()
-
-    showWindow()
-    await flush()
-    expect(polls).toHaveLength(1)
-  })
-
-  it('rethrows an answer the gateway refused for a reason other than a gone wait', async () => {
-    const { store } = await load()
-
-    store.$toolhostStatus.set(RUNNING)
-    await vi.waitFor(() => expect(polls).toHaveLength(1))
-    polls[0].resolve({ prompts: [row('p1')] })
-    await vi.waitFor(() => expect(store.$toolhostPrompts.get()).toHaveLength(1))
-
-    answerResult = async () => {
-      throw new Error('410: {"detail":"device is offline"}')
+    for (const [id, value] of [
+      ['c1', 'once'],
+      ['c2', 'session'],
+      ['c3', 'deny']
+    ]) {
+      pushPrompt({ id, kind: 'confirm' })
+      await store.answerToolhostPrompt(id, value)
+      expect(answerPrompt).toHaveBeenLastCalledWith({ id, value })
     }
 
-    await expect(store.answerToolhostPrompt('p1', 'x')).rejects.toThrow('410')
+    expect(store.$toolhostPrompts.get()).toEqual([])
+  })
+})
+
+describe('ToolHost routing hint', () => {
+  it("labels the client with this machine's device id only while the ToolHost is enabled", async () => {
+    const { identity } = await load()
+    const label = async () => (await identity.desktopClientIdentity()).device_id
+
+    expect(await label()).toBeUndefined()
+
+    pushStatus(status())
+    expect(await label()).toBe('dev-a')
+
+    pushStatus(status({ deviceId: null }))
+    expect(await label()).toBeUndefined()
+
+    pushStatus(status({ deviceId: 'dev-b', enabled: false, state: 'disabled' }))
+    expect(await label()).toBeUndefined()
   })
 })

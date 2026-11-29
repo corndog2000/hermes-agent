@@ -390,6 +390,11 @@ export class JsonRpcGatewayClient {
     return new Error(`${this.options.connectErrorMessage} (${detail})`)
   }
 
+  /** Re-send `clientIdentity()` on the live connection after the host's label changed. */
+  reannounceClientIdentity(): void {
+    this.channel.reannounceClientIdentity()
+  }
+
   close(): void {
     this.invalidate()
   }

@@ -22,12 +22,10 @@ vi.mock('@/store/toolhost', async () => {
 
 const answer = vi.mocked(answerToolhostPrompt)
 
-const prompt = (promptId: string, kind: ToolhostPrompt['kind'], extra: Partial<ToolhostPrompt> = {}): ToolhostPrompt => ({
-  age_secs: 0,
-  device_id: 'dev-a',
+const prompt = (id: string, kind: ToolhostPrompt['kind'], extra: Partial<ToolhostPrompt> = {}): ToolhostPrompt => ({
+  id,
   kind,
-  prompt_id: promptId,
-  title: `Prompt ${promptId}`,
+  title: `Prompt ${id}`,
   ...extra
 })
 
@@ -53,16 +51,41 @@ describe('ToolhostPromptDialog', () => {
     await waitFor(() => expect(answer).toHaveBeenCalledWith('c1', false))
   })
 
-  it('the close button declines a secret prompt with null', async () => {
+  it('the close button declines a secret prompt with an empty string', async () => {
     render(<ToolhostPromptDialog />)
     show(prompt('s1', 'secret'))
 
     fireEvent.click(await screen.findByRole('button', { name: 'Close' }))
 
-    await waitFor(() => expect(answer).toHaveBeenCalledWith('s1', null))
+    await waitFor(() => expect(answer).toHaveBeenCalledWith('s1', ''))
   })
 
-  it('opening from a poll does not focus the field, and typed secrets do not carry to the next prompt', async () => {
+  it.each([
+    ['Allow once', 'once'],
+    ['Allow for this chat', 'session'],
+    ['Deny', 'deny']
+  ])('a confirm prompt answers "%s" with %s and shows the call summary', async (label, value) => {
+    render(<ToolhostPromptDialog />)
+    show(prompt('k1', 'confirm', { allowSession: true, summary: 'write_file ~/notes.txt', tool: 'write_file' }))
+
+    expect(await screen.findByText('write_file ~/notes.txt')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: label }))
+
+    await waitFor(() => expect(answer).toHaveBeenCalledWith('k1', value))
+  })
+
+  it('offers no session grant when the device does not allow one, and Esc denies', async () => {
+    render(<ToolhostPromptDialog />)
+    show(prompt('k2', 'confirm', { allowSession: false }))
+
+    expect(await screen.findByRole('button', { name: 'Allow once' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Allow for this chat' })).toBeNull()
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+
+    await waitFor(() => expect(answer).toHaveBeenCalledWith('k2', 'deny'))
+  })
+
+  it('opening from a background event does not focus the field, and typed secrets do not carry to the next prompt', async () => {
     render(<ToolhostPromptDialog />)
     show(prompt('s1', 'secret', { placeholder: 'Master password' }))
 
@@ -77,14 +100,14 @@ describe('ToolhostPromptDialog', () => {
     expect((screen.getByPlaceholderText('Master password') as HTMLInputElement).value).toBe('')
   })
 
-  it('says so when the gateway refuses the answer', async () => {
-    const refused = new Error('410: {"detail":"device is offline"}')
+  it('says so when the answer cannot be handed to the tool host', async () => {
+    const refused = new Error('tool host bridge closed')
     answer.mockRejectedValueOnce(refused)
     render(<ToolhostPromptDialog />)
     show(prompt('c1', 'consent'))
 
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
 
-    await waitFor(() => expect(notifyError).toHaveBeenCalledWith(refused, 'Could not send your answer to the gateway'))
+    await waitFor(() => expect(notifyError).toHaveBeenCalledWith(refused, 'Could not send your answer to the tool host'))
   })
 })

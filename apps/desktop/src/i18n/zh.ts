@@ -1238,15 +1238,23 @@ export const zhOverrides = {
       minimizeToTrayUnavailable: '系统托盘不可用。窗口将正常最小化和关闭。关闭此选项后重新开启即可重试。',
       toolhostTitle: '在此电脑上运行代理工具',
       toolhostDesc:
-        '在后台运行 Hermes 工具主机，连接到网关并在这台电脑上执行代理工具调用（终端、文件、浏览器）。网关会按会话决定由哪台设备运行工具；当网关指定此设备时才会使用它。',
+        '在后台运行 Hermes 工具主机，连接到你的主网关并在这台电脑上执行代理工具调用（终端、文件、浏览器）。只有来自本机此应用、且由你的账户注册的对话，其工具调用才会在这里运行。',
       toolhostUnconfigured: '此电脑上未找到 Hermes Python 运行时，工具主机暂时无法启动。',
-      toolhostWsUrlLabel: '网关 WebSocket URL',
-      toolhostTokenLabel: '令牌',
-      toolhostTokenPlaceholder: '网关处插件的令牌',
-      toolhostTokenSet: '此电脑上已保存令牌。',
-      toolhostTokenUnset: '尚未保存令牌。',
-      toolhostTokenReplacePlaceholder: '输入新令牌以替换已保存的令牌',
-      toolhostTokenClear: '清除令牌',
+      toolhostFollows: gateway => `跟随你的主连接：${gateway}`,
+      toolhostFollowsNone: '尚无可跟随的主连接。请先连接到网关。',
+      toolhostConfirmLabel: '运行前询问',
+      toolhostConfirmModes: {
+        dangerous: '仅危险操作',
+        changes: '更改（推荐）',
+        all: '每次工具调用'
+      },
+      toolhostConfirmModeDesc: {
+        dangerous: '仅在危险命令、脚本和破坏性的电脑操作前询问。',
+        changes: '还会在任何更改本机或从本机向外发送的操作前询问。',
+        all: '还会在读取文件、列出进程和截屏前询问。'
+      },
+      toolhostConfirmAlways: '敏感位置（SSH 与云密钥、浏览器配置文件、启动项、Hermes 密钥）始终询问，且仅允许一次。',
+      toolhostConfirmLocal: '提示在本机上回答，绝不会发送到网关。',
       toolhostStateRunning: pid =>
         pid === null ? '运行中 — 正在监听网关的工具调用' : `运行中（PID ${pid}）— 正在监听网关的工具调用`,
       toolhostStateStarting: '正在启动…',
@@ -1335,7 +1343,10 @@ export const zhOverrides = {
       saveAndFill: '保存并填充',
       unlock: '解锁',
       submitCode: '使用验证码',
-      answerFailed: '无法将你的回答发送到网关'
+      allowOnce: '允许一次',
+      allowSession: '在此对话中允许',
+      deny: '拒绝',
+      answerFailed: '无法将你的回答发送到工具主机'
     },
     hudModifier: {
       title: '轻按唤出 HUD',

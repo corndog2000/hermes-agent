@@ -87,4 +87,28 @@ describe('desktopClientIdentity', () => {
     await expect(desktopClientIdentity()).resolves.toEqual({ ...DESKTOP, version: '0.21.5+1913' })
     expect(read).toHaveBeenCalledOnce()
   })
+
+  it('carries the device_id routing hint only while one is set, and tells listeners when it changes', async () => {
+    vi.resetModules()
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { getVersion: async () => ({ appVersion: '1.2.3' }) }
+
+    const mod = await import('./client-identity')
+    const changed = vi.fn()
+    const off = mod.onClientIdentityChange(changed)
+
+    await expect(mod.desktopClientIdentity()).resolves.toEqual({ ...DESKTOP, version: '1.2.3' })
+
+    mod.setClientDeviceId('laptop-1')
+    mod.setClientDeviceId('laptop-1')
+    expect(changed).toHaveBeenCalledOnce()
+    await expect(mod.desktopClientIdentity()).resolves.toEqual({ ...DESKTOP, device_id: 'laptop-1', version: '1.2.3' })
+
+    mod.setClientDeviceId(null)
+    expect(changed).toHaveBeenCalledTimes(2)
+    await expect(mod.desktopClientIdentity()).resolves.toEqual({ ...DESKTOP, version: '1.2.3' })
+
+    off()
+    mod.setClientDeviceId('laptop-2')
+    expect(changed).toHaveBeenCalledTimes(2)
+  })
 })

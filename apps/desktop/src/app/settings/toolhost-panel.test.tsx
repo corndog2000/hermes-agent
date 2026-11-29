@@ -4,7 +4,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/store/notifications', () => ({ notify: vi.fn(), notifyError: vi.fn() }))
 
-const ENABLED = { attempts: 0, enabled: true, lastError: null, nextRetryAt: null, pid: null, state: 'running' as const }
+const ENABLED = {
+  attempts: 0,
+  deviceId: 'dev-a',
+  enabled: true,
+  gateway: 'hg.example.com',
+  lastError: null,
+  nextRetryAt: null,
+  pid: null,
+  state: 'running' as const
+}
 
 const bridge = {
   browserCheck: vi.fn(async () => {
@@ -13,13 +22,16 @@ const bridge = {
   computerUseCheck: vi.fn(async () => {
     throw new Error('probe exited 1')
   }),
-  getConfig: vi.fn(async () => ({ enabled: true, tokenSet: true, wsUrl: '' })),
-  getDeviceId: vi.fn(async () => null),
+  getConfig: vi.fn(async () => ({ confirm: 'changes', enabled: true })),
+  getDeviceId: vi.fn(async () => 'dev-a'),
+  getPrompts: vi.fn(async () => []),
   getStatus: vi.fn(async () => ENABLED),
   onBrowserProgress: () => () => undefined,
   onComputerUseEvent: () => () => undefined,
+  onPrompt: () => () => undefined,
+  onPromptWithdrawn: () => () => undefined,
   onStatus: () => () => undefined,
-  setConfig: vi.fn(async () => ({ enabled: true, tokenSet: false, wsUrl: '' }))
+  setConfig: vi.fn(async (patch: { confirm?: string }) => ({ confirm: patch.confirm ?? 'changes', enabled: true }))
 }
 
 // The store binds the preload bridge at module load: install it, then import.
@@ -52,16 +64,23 @@ describe('ToolhostPanel', () => {
     await waitFor(() => expect(bridge.browserCheck).toHaveBeenCalledTimes(2))
   })
 
-  it('never shows the token, only whether one is saved, and clears it on request', async () => {
+  it('names the gateway it follows and persists the confirm mode through setConfig', async () => {
     await renderPanel()
 
-    expect(await screen.findByText('A token is saved on this machine.')).toBeTruthy()
-    expect(screen.getByPlaceholderText('Enter a new token to replace the saved one')).toHaveProperty('value', '')
+    expect(await screen.findByText('Follows your primary connection: hg.example.com')).toBeTruthy()
+    expect(screen.getByText(/never sent to the gateway/)).toBeTruthy()
     expect(screen.queryByText(/PID/)).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear token' }))
+    // jsdom lacks scrollIntoView, which Radix Select calls when it opens.
+    Element.prototype.scrollIntoView = vi.fn()
+    const trigger = await screen.findByRole('combobox', { name: 'Ask before running' })
+    await act(async () => {
+      fireEvent.click(trigger)
+    })
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('option', { name: 'Every tool call' }))
+    })
 
-    await waitFor(() => expect(bridge.setConfig).toHaveBeenCalledWith({ token: '' }))
-    expect(await screen.findByText('No token saved.')).toBeTruthy()
+    await waitFor(() => expect(bridge.setConfig).toHaveBeenCalledWith({ confirm: 'all' }))
   })
 })

@@ -10,7 +10,7 @@ import {
 import { map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest } from '@/global'
-import { desktopClientIdentity } from '@/lib/client-identity'
+import { desktopClientIdentity, onClientIdentityChange } from '@/lib/client-identity'
 
 import { CanonicalDesktopProtocol, canonicalProfile, canonicalPromptParams, canonicalSessionKey, openGatewaySocket, recordCanonicalOwner, splitRewindSubmit } from './canonical-protocol'
 import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } from './dial-readiness'
@@ -28,6 +28,23 @@ import { DialReadiness, GATEWAY_NOT_CONNECTED_MESSAGE, remainingRequestBudget } 
 // keep the short default so a genuinely-dead backend is still detected fast.
 export const STARTUP_REQUEST_TIMEOUT_MS = 60_000
 const DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS = 30_000
+
+// Every gateway connection this window made, weakly held: a client-label change (the ToolHost's
+// device_id appearing, changing or withdrawn) is re-sent on each live connection at once.
+const liveGateways = new Set<WeakRef<HermesGateway>>()
+
+onClientIdentityChange(() => {
+  for (const ref of liveGateways) {
+    const gateway = ref.deref()
+
+    if (gateway) {
+      gateway.reannounceClientIdentity()
+    } else {
+      liveGateways.delete(ref)
+    }
+  }
+})
+
 // prompt.submit is effectively fire-and-forget: turn completion is signaled by
 // stream / message.complete events, NOT by the RPC return. A long turn (MoA
 // presets running references + aggregator in series, deep reasoning, large tool
@@ -593,6 +610,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
       requestTimeoutMs: DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS,
       socketFactory: openGatewaySocket
     })
+    liveGateways.add(new WeakRef(this))
     // The wire follows the peer's explicit advertisement, read before any subscriber runs; a
     // native dial is canonical by provenance.
     super.on('gateway.ready', event => this.readiness.adoptReady(this.connectionGeneration, () => {

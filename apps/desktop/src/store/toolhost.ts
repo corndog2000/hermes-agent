@@ -1,12 +1,11 @@
 import { atom } from 'nanostores'
 
-import { $apiRequestScope, hermesApiAs, type ResolvedOwner, resolveOwnerNow } from '@/api/client'
-import { pluginRest } from '@/api/plugins'
+import { setClientDeviceId } from '@/lib/client-identity'
 
 import { type BrowserDepsProgress, type BrowserDepsReport } from '../../electron/browser-deps'
 import { type ComputerUseEvent, type ComputerUseReport } from '../../electron/toolhost-computer-use'
 import type { ToolhostConfigPatch, ToolhostConfigWire } from '../../electron/toolhost-config'
-import { filterOwnPrompts, type ToolhostPrompt } from '../../electron/toolhost-prompts'
+import type { ToolhostPrompt } from '../../electron/toolhost-prompts'
 import type { ToolhostStatus } from '../../electron/toolhost-supervisor'
 
 // The renderer's cache of the ToolHost supervisor's status (Electron owns the
@@ -28,148 +27,32 @@ export const $computerUseChecking = atom(false)
 export const $computerUseEvent = atom<ComputerUseEvent | null>(null)
 /** The grant CLI's guidance lines for the current/last grant attempt. */
 export const $computerUseGrantLines = atom<string[]>([])
-/** P4: prompts the gateway holds for THIS device (modal queue). The queue is
- *  polled from here through the app's plugin REST door (`/api/plugins/local-run/
- *  prompts`) — same auth/profile scope as every other plugin call — but only while
- *  the ToolHost child runs and this window is visible: a parked prompt only exists
- *  behind a live call, and a hidden window cannot show the modal. */
+/** Prompts this machine's ToolHost is waiting on (modal queue, oldest first). They arrive over the
+ *  ToolHost's local channel through Electron main and are answered back the same way: a secret or a
+ *  consent never crosses any gateway. */
 export const $toolhostPrompts = atom<ToolhostPrompt[]>([])
 
-const PROMPT_POLL_MS = 2000
-
 let subscribed = false
-let polling = false
-// One timer chain at a time: a restart bumps the chain, and the old chain's
-// in-flight tick stops rescheduling itself when it lands.
-let pollChain = 0
-let promptTimer: ReturnType<typeof setTimeout> | undefined
-// Bumped whenever the queue's meaning changes under an in-flight poll (stop,
-// answer, scope switch): a poll started under an older generation drops its result.
-let promptGeneration = 0
-// Answered ids stay hidden until a poll no longer lists them: a GET the gateway
-// served before the answer's POST landed would otherwise redraw the prompt.
-let answeredPrompts = new Set<string>()
-// The (connection, profile) the queue was read from. Answers go back through it
-// only, so a secret never reaches a gateway that did not ask for it.
-let promptOwner: null | ResolvedOwner = null
-let promptScope = ''
-// A scope whose gateway 404'd /prompts has no local-run plugin: a missing
-// capability, not a blip, so it is not polled again until the scope changes.
-let missingScope: null | string = null
 
-const scopeKey = (owner: ResolvedOwner) => `${owner.connectionId ?? ''}\n${owner.profile ?? ''}`
-
-// hermesApi rejects with `Error("<status>: <body>")`.
-const isNotFound = (error: unknown) => /^404\b/.test(error instanceof Error ? error.message : String(error))
-
-function resetPromptQueue(): void {
-  promptGeneration += 1
-  answeredPrompts = new Set()
-  promptOwner = null
-  $toolhostPrompts.set([])
-}
-
-function applyPrompts(owner: ResolvedOwner, rows: ToolhostPrompt[]): void {
-  const listed = new Set(rows.map(row => row.prompt_id))
-  answeredPrompts = new Set([...answeredPrompts].filter(id => listed.has(id)))
-  promptOwner = owner
-
-  const next = rows.filter(row => !answeredPrompts.has(row.prompt_id))
+function addPrompt(prompt: ToolhostPrompt): void {
   const current = $toolhostPrompts.get()
 
-  if (next.length !== current.length || next.some((row, index) => row.prompt_id !== current[index].prompt_id)) {
-    $toolhostPrompts.set(next)
+  if (!current.some(row => row.id === prompt.id)) {
+    $toolhostPrompts.set([...current, prompt])
   }
 }
 
-async function pollToolhostPrompts(chain: number): Promise<void> {
-  promptTimer = undefined
+function dropPrompt(id: string): void {
+  const current = $toolhostPrompts.get()
 
-  // Hidden: the chain ends here and visibilitychange restarts it.
-  if (!bridge || chain !== pollChain || document.hidden) {
-    return
-  }
-
-  // Read synchronously right before the request: pluginRest resolves the same
-  // ambient scope when it is called, so `owner` is the gateway that answers.
-  const owner = resolveOwnerNow()
-  const scope = scopeKey(owner)
-
-  if (scope === missingScope) {
-    return
-  }
-
-  const generation = promptGeneration
-
-  try {
-    const [deviceId, body] = await Promise.all([
-      bridge.getDeviceId(),
-      pluginRest<{ prompts?: unknown }>('local-run', '/prompts')
-    ])
-
-    if (generation === promptGeneration) {
-      applyPrompts(owner, filterOwnPrompts(body.prompts, deviceId))
-    }
-  } catch (error) {
-    if (isNotFound(error)) {
-      missingScope = scope
-
-      return
-    }
-    // Gateway offline / blip: keep the last list, retry next tick.
-  }
-
-  if (chain === pollChain) {
-    promptTimer = setTimeout(() => void pollToolhostPrompts(chain), PROMPT_POLL_MS)
+  if (current.some(row => row.id === id)) {
+    $toolhostPrompts.set(current.filter(row => row.id !== id))
   }
 }
 
-function restartPromptPolling(): void {
-  if (!polling) {
-    return
-  }
-
-  pollChain += 1
-  clearTimeout(promptTimer)
-  void pollToolhostPrompts(pollChain)
-}
-
-function setToolhostPromptPolling(on: boolean): void {
-  if (on === polling) {
-    return
-  }
-
-  polling = on
-
-  if (on) {
-    restartPromptPolling()
-
-    return
-  }
-
-  pollChain += 1
-  clearTimeout(promptTimer)
-  promptTimer = undefined
-  resetPromptQueue()
-}
-
-/** A gateway switch is a re-home: the outgoing gateway's prompts (and its
- *  missing-plugin verdict) must not survive into the next one. */
-export function wipeToolhostPromptsForGatewaySwitch(): void {
-  missingScope = null
-  resetPromptQueue()
-}
-
-function onRequestScopeChange(): void {
-  const next = scopeKey(resolveOwnerNow())
-
-  if (next === promptScope) {
-    return
-  }
-
-  promptScope = next
-  wipeToolhostPromptsForGatewaySwitch()
-  restartPromptPolling()
+/** The label's `device_id` routing hint: this machine's device id while the ToolHost is enabled. */
+function syncClientDeviceId(status: null | ToolhostStatus): void {
+  setClientDeviceId(status && status.enabled ? (status.deviceId ?? null) : null)
 }
 
 /** Starts the status subscription (idempotent); pulls the current state once. */
@@ -179,7 +62,10 @@ export function connectToolhost(): void {
   }
 
   subscribed = true
+  $toolhostStatus.subscribe(syncClientDeviceId)
   bridge.onStatus(status => $toolhostStatus.set(status))
+  bridge.onPrompt(addPrompt)
+  bridge.onPromptWithdrawn(({ id }) => dropPrompt(id))
   bridge.onBrowserProgress(progress => $browserDepsProgress.set(progress))
   bridge.onComputerUseEvent(event => {
     $computerUseEvent.set(event)
@@ -188,14 +74,11 @@ export function connectToolhost(): void {
       $computerUseGrantLines.set([...$computerUseGrantLines.get(), event.line])
     }
   })
-  promptScope = scopeKey(resolveOwnerNow())
-  $apiRequestScope.listen(onRequestScopeChange)
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      restartPromptPolling()
-    }
-  })
-  $toolhostStatus.subscribe(status => setToolhostPromptPolling(status?.state === 'running'))
+
+  bridge
+    .getPrompts()
+    .then(prompts => prompts.forEach(addPrompt))
+    .catch(() => undefined)
 
   bridge
     .getStatus()
@@ -301,38 +184,11 @@ export async function grantComputerUse(): Promise<ComputerUseReport> {
   }
 }
 
-/** Answers one prompt through the scope it was read from; the modal closes
- *  optimistically. A 404 means the wait is already gone (the device side fails
- *  closed on its own); any other failure rethrows and lets the next poll redraw
- *  the prompt if the gateway still holds it. */
-export async function answerToolhostPrompt(promptId: string, value: unknown): Promise<void> {
-  const owner = promptOwner
-
-  promptGeneration += 1
-  answeredPrompts.add(promptId)
-  $toolhostPrompts.set($toolhostPrompts.get().filter(p => p.prompt_id !== promptId))
-
-  // The scope switched since this prompt was read: its gateway is no longer the
-  // active one, so the answer is dropped instead of sent anywhere else.
-  if (!owner || scopeKey(owner) !== scopeKey(resolveOwnerNow())) {
-    return
-  }
-
-  try {
-    await hermesApiAs<{ ok: boolean }>(owner, {
-      body: { prompt_id: promptId, value },
-      method: 'POST',
-      path: '/api/plugins/local-run/prompts/answer'
-    })
-  } catch (error) {
-    if (isNotFound(error)) {
-      return
-    }
-
-    answeredPrompts.delete(promptId)
-
-    throw error
-  }
+/** Answers one prompt on this machine; the modal closes at once. An unknown id (already withdrawn)
+ *  is the ToolHost's to ignore: it fails closed on its own. */
+export async function answerToolhostPrompt(id: string, value: unknown): Promise<void> {
+  dropPrompt(id)
+  await bridge?.answerPrompt({ id, value })
 }
 
 export async function setToolhostEnabled(enabled: boolean): Promise<ToolhostStatus> {

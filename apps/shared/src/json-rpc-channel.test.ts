@@ -311,6 +311,34 @@ describe('JsonRpcRequestChannel', () => {
     expect(plain.sent.map(frame => (JSON.parse(frame) as { params: unknown }).params)).toEqual([{ server_requests: true }])
   })
 
+  it('re-sends the current client label on the live connection only after its first announcement', async () => {
+    let client: { device_id?: string; kind: string; name: string } = { kind: 'desktop', name: 'hermes-desktop' }
+    const channel = new JsonRpcRequestChannel({ clientIdentity: () => client, requestIdPrefix: 'r' })
+    const { sent, transport } = spyTransport()
+    const params = () => sent.map(frame => (JSON.parse(frame) as { params: unknown }).params)
+
+    const settle = async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+
+    channel.attach(transport)
+    channel.reannounceClientIdentity()
+    await settle()
+    expect(params()).toEqual([])
+
+    channel.handleFrame(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { payload: {}, type: 'gateway.ready' } }))
+    await settle()
+    client = { ...client, device_id: 'laptop-1' }
+    channel.reannounceClientIdentity()
+    await settle()
+    expect(params()).toEqual([
+      { server_requests: true },
+      { client: { kind: 'desktop', name: 'hermes-desktop' } },
+      { client: { device_id: 'laptop-1', kind: 'desktop', name: 'hermes-desktop' } }
+    ])
+  })
+
   it('remembers client_activity from the capabilities answer for that connection only', async () => {
     const channel = new JsonRpcRequestChannel({ requestIdPrefix: 'a' })
 

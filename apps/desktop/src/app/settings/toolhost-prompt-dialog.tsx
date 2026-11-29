@@ -19,19 +19,25 @@ import { isAuxiliaryWindow } from '@/store/windows'
 
 import type { ToolhostPrompt } from '../../../electron/toolhost-prompts'
 
-// Esc, ✕ and Cancel all decline: consent answers false, every other kind null.
-const declineValue = (prompt: ToolhostPrompt) => (prompt.kind === 'consent' ? false : null)
+// Esc, ✕ and Cancel/Deny all decline, in each kind's own declining value (the local channel contract).
+const DECLINE: Record<ToolhostPrompt['kind'], unknown> = {
+  confirm: 'deny',
+  consent: false,
+  save_login: null,
+  secret: '',
+  text: ''
+}
 
 /**
  * Device prompts: while a tool call runs on THIS machine, the agent may need
  * something only the human can give — a password-manager master password, a 2FA
- * code, a login to save, or approval of a dangerous command / computer-use action
- * / card fill. The ToolHost parks the call and asks through the gateway; the
- * renderer store polls the gateway's queue (main only supplies this machine's
- * device id). One modal at a time (the agent's call is parked anyway); the secret
- * fields post straight to the gateway and never land in the conversation.
+ * code, a login to save, approval of a dangerous command / computer-use action
+ * / card fill, or confirmation of a tool call under this device's confirm policy.
+ * The ToolHost parks the call and asks Electron main over its local channel;
+ * answers go back the same way and never reach any gateway or the conversation.
+ * One modal at a time (the agent's call is parked anyway).
  *
- * The modal opens from a background poll, so it never moves focus into a field:
+ * The modal opens from a background event, so it never moves focus into a field:
  * focus lands on the dialog itself, keystrokes meant for the composer go nowhere,
  * and a stray Enter cannot submit a half-typed secret.
  */
@@ -45,7 +51,7 @@ export function ToolhostPromptDialog() {
 
   useEffect(() => {
     setBusy(false)
-  }, [prompt?.prompt_id])
+  }, [prompt?.id])
 
   if (!bridgeAvailable || !prompt || isAuxiliaryWindow()) {
     return null
@@ -55,7 +61,7 @@ export function ToolhostPromptDialog() {
     <Dialog
       onOpenChange={open => {
         if (!open && !busy) {
-          void answer(prompt, declineValue(prompt))
+          void answer(prompt, DECLINE[prompt.kind])
         }
       }}
       open
@@ -80,7 +86,7 @@ export function ToolhostPromptDialog() {
         <PromptBody
           busy={busy}
           c={c}
-          key={prompt.prompt_id}
+          key={prompt.id}
           onAnswer={value => void answer(prompt, value)}
           prompt={prompt}
           t={t}
@@ -92,11 +98,10 @@ export function ToolhostPromptDialog() {
   async function answer(row: ToolhostPrompt, value: unknown): Promise<void> {
     setBusy(true)
 
-    // The store removes the row optimistically and stays silent when the wait is
-    // already gone (the device side fails closed on its own). Anything else —
-    // device offline, send failed, network — is said out loud.
+    // The store removes the row at once; a failed hand-off to main is said out loud
+    // (the ToolHost then fails the prompt closed on its own timeout).
     try {
-      await answerToolhostPrompt(row.prompt_id, value)
+      await answerToolhostPrompt(row.id, value)
     } catch (error) {
       setBusy(false)
       notifyError(error, c.answerFailed)
@@ -124,10 +129,31 @@ function PromptBody({
   const [password, setPassword] = useState('')
 
   const decline = (
-    <Button disabled={busy} onClick={() => onAnswer(declineValue(prompt))} size="sm" type="button" variant="outline">
+    <Button disabled={busy} onClick={() => onAnswer(DECLINE[prompt.kind])} size="sm" type="button" variant="outline">
       {t.common.cancel}
     </Button>
   )
+
+  if (prompt.kind === 'confirm') {
+    return (
+      <>
+        {prompt.summary && <LogView className="max-h-48 text-foreground">{prompt.summary}</LogView>}
+        <DialogFooter>
+          <Button disabled={busy} onClick={() => onAnswer('deny')} size="sm" type="button" variant="outline">
+            {c.deny}
+          </Button>
+          {prompt.allowSession && (
+            <Button disabled={busy} onClick={() => onAnswer('session')} size="sm" type="button" variant="outline">
+              {c.allowSession}
+            </Button>
+          )}
+          <Button disabled={busy} onClick={() => onAnswer('once')} size="sm" type="button">
+            {c.allowOnce}
+          </Button>
+        </DialogFooter>
+      </>
+    )
+  }
 
   if (prompt.kind === 'consent') {
     // The command being approved is shown whole (wrapped, scrollable, mono):

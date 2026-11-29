@@ -12,7 +12,6 @@ function deps(connection: ToolhostDialConnection | null): ToolhostDialDeps & { m
   return {
     localRunWsUrl: baseUrl => `${baseUrl.replace(/^http/, 'ws')}/api/plugins/local-run/ws`,
     log: () => undefined,
-    matchesBaseUrl: (url, baseUrl) => new URL(url).host === new URL(baseUrl).host,
     mintWsTicket: vi.fn(async () => 'tkt'),
     nativeAccessToken: async () => 'bearer-1',
     primaryConnection: async () => connection,
@@ -23,29 +22,37 @@ function deps(connection: ToolhostDialConnection | null): ToolhostDialDeps & { m
 }
 
 describe('resolveToolhostDial', () => {
-  it('follows the primary connection with its credentials and a fresh ticket', async () => {
-    expect(await resolveToolhostDial('', deps(OAUTH_REMOTE))).toEqual({
+  it('follows the primary connection with its credentials and a fresh ticket kept out of the URL', async () => {
+    expect(await resolveToolhostDial(deps(OAUTH_REMOTE))).toEqual({
+      gateway: 'hg.example',
       headers: {
         Authorization: 'Bearer bearer-1',
         'CF-Access-Client-Id': 'svc',
         Cookie: 'session=1',
         'X-Stored': 'stored'
       },
-      url: 'wss://hg.example/api/plugins/local-run/ws?ticket=tkt'
+      ticket: 'tkt',
+      url: 'wss://hg.example/api/plugins/local-run/ws'
     })
   })
 
-  it('never hands the primary connection credentials to a persisted URL on another host', async () => {
-    const d = deps(OAUTH_REMOTE)
+  it('refuses a remote gateway over plain http before building any credential', async () => {
+    const d = deps({ authMode: 'oauth', baseUrl: 'http://hg.example:8642' })
 
-    expect(await resolveToolhostDial('wss://lan-box:9119/api/plugins/local-run/ws', d)).toEqual({
-      headers: {},
-      url: 'wss://lan-box:9119/api/plugins/local-run/ws'
-    })
+    await expect(resolveToolhostDial(d)).rejects.toThrow('refusing to dial hg.example:8642 over http')
     expect(d.mintWsTicket).not.toHaveBeenCalled()
   })
 
-  it('has nowhere to dial without a persisted URL or a connection', async () => {
-    expect(await resolveToolhostDial('  ', deps(null))).toEqual({ headers: {}, url: '' })
+  it('allows plain http to a loopback gateway, without a ticket outside oauth', async () => {
+    for (const baseUrl of ['http://127.0.0.1:9119', 'http://localhost:9119', 'http://[::1]:9119']) {
+      const dial = await resolveToolhostDial(deps({ authMode: 'token', baseUrl }))
+
+      expect(dial?.url).toBe(`${baseUrl.replace(/^http/, 'ws')}/api/plugins/local-run/ws`)
+      expect(dial?.ticket).toBe('')
+    }
+  })
+
+  it('has nowhere to dial without a primary connection', async () => {
+    expect(await resolveToolhostDial(deps(null))).toBeNull()
   })
 })
