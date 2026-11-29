@@ -12,8 +12,8 @@ import { BrowserWindow } from 'electron'
 
 import type { BrowserDepsManager, BrowserDepsReport } from './browser-deps'
 import type { ComputerUseManager, ComputerUseReport } from './toolhost-computer-use'
-import type { ToolhostConfig, ToolhostConfigPatch, ToolhostCrypto } from './toolhost-config'
-import { readToolhostConfig, writeToolhostConfig } from './toolhost-config'
+import type { ToolhostConfigPatch, ToolhostConfigStore, ToolhostConfigWire } from './toolhost-config'
+import { readToolhostConfig, toolhostConfigWire, writeToolhostConfig } from './toolhost-config'
 import type { ToolhostSupervisor } from './toolhost-supervisor'
 
 interface IpcMainHandleLike {
@@ -27,24 +27,27 @@ export interface ToolhostIpcDeps {
   browserDeps: BrowserDepsManager
   /** The P5 Computer-Use probe (electron/toolhost-computer-use.ts). */
   computerUse: ComputerUseManager
-  /** The machine store file (`uiPreferencesPath(uiPreferencesRoot(home))`). */
-  preferencesFile: string
+  /** The settings' homes: the machine store plus the token's secret file. */
+  config: ToolhostConfigStore
   /** `<HERMES_HOME>/local-run` — where the toolhost persists `device_id`. */
   deviceDir: string
-  /** Keyring seal for the token at rest (Electron safeStorage in main). */
-  crypto?: ToolhostCrypto
-  /** Main restarts the running child so fresh URL/token reach its next spawn. */
-  afterConfigSaved?: (config: ToolhostConfig) => Promise<void> | void
+  /** Main restarts the child so a fresh URL/token reaches its next spawn. */
+  afterConfigSaved?: () => Promise<void> | void
 }
 
 const patchFrom = (payload: unknown): ToolhostConfigPatch => {
   const source = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
   const patch: ToolhostConfigPatch = {}
 
+  if (typeof source.enabled === 'boolean') {
+    patch.enabled = source.enabled
+  }
+
   if (typeof source.wsUrl === 'string') {
     patch.wsUrl = source.wsUrl.trim()
   }
 
+  // Omitted keeps the stored token; '' clears it.
   if (typeof source.token === 'string') {
     patch.token = source.token
   }
@@ -52,7 +55,7 @@ const patchFrom = (payload: unknown): ToolhostConfigPatch => {
   return patch
 }
 
-export function registerToolhostIpc({ afterConfigSaved, browserDeps, computerUse, crypto, deviceDir, ipcMain, preferencesFile, supervisor }: ToolhostIpcDeps): void {
+export function registerToolhostIpc({ afterConfigSaved, browserDeps, computerUse, config, deviceDir, ipcMain, supervisor }: ToolhostIpcDeps): void {
   supervisor.onStatusChanged(status => {
     for (const window of BrowserWindow.getAllWindows()) {
       // A quit-time state change can race window teardown; a dead window
@@ -80,22 +83,30 @@ export function registerToolhostIpc({ afterConfigSaved, browserDeps, computerUse
   })
 
   ipcMain.handle('hermes:toolhost:get-status', () => supervisor.getStatus())
-  ipcMain.handle('hermes:toolhost:get-config', () => readToolhostConfig(preferencesFile, crypto))
+  // The renderer never sees the token, only whether one is stored.
+  ipcMain.handle('hermes:toolhost:get-config', (): ToolhostConfigWire => toolhostConfigWire(readToolhostConfig(config)))
 
   ipcMain.handle('hermes:toolhost:set-enabled', async (_event, payload) => {
     const enabled = Boolean((payload as { enabled?: unknown } | undefined)?.enabled)
 
-    await writeToolhostConfig(preferencesFile, { enabled }, crypto)
+    await writeToolhostConfig(config, { enabled })
 
     return supervisor.setEnabled(enabled)
   })
 
-  ipcMain.handle('hermes:toolhost:set-config', async (_event, payload) => {
-    const config = await writeToolhostConfig(preferencesFile, patchFrom(payload), crypto)
+  ipcMain.handle('hermes:toolhost:set-config', async (_event, payload): Promise<ToolhostConfigWire> => {
+    const patch = patchFrom(payload)
+    const saved = await writeToolhostConfig(config, patch)
 
-    await afterConfigSaved?.(config)
+    // A toggle flip spawns or stops with the saved values; otherwise a dial
+    // change restarts the child it would otherwise never reach.
+    if (patch.enabled !== undefined && patch.enabled !== supervisor.getStatus().enabled) {
+      await supervisor.setEnabled(patch.enabled)
+    } else if (patch.token !== undefined || patch.wsUrl !== undefined) {
+      await afterConfigSaved?.()
+    }
 
-    return config
+    return toolhostConfigWire(saved)
   })
 
   // ── P4: browser onboarding + vault prompts ──────────────────────────────

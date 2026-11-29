@@ -9,10 +9,10 @@ import type { HudModifierApi } from '../electron/hud-modifier-types'
 import type { MachineProfile } from '../electron/machine-profile'
 import type { HermesNotification } from '../electron/notification-types'
 import type { KeepAwakeMode } from '../electron/power-save'
-import type { ComputerUseEvent, ComputerUseReport } from '../electron/toolhost-computer-use'
-import type { ToolhostConfig } from '../electron/toolhost-config'
-import type { ToolhostStatus } from '../electron/toolhost-supervisor'
 import type { PresenceSnapshot } from '../electron/presence'
+import type { ComputerUseEvent, ComputerUseReport } from '../electron/toolhost-computer-use'
+import type { ToolhostConfigPatch, ToolhostConfigWire } from '../electron/toolhost-config'
+import type { ToolhostStatus } from '../electron/toolhost-supervisor'
 import type { UpdateHoldWire } from '../electron/update-hold-types'
 import type { UpdateRunReport } from '../electron/updater/update-metrics'
 import type { WindowSizeMode } from '../electron/window-size-types'
@@ -454,14 +454,16 @@ declare global {
         onChanged: (callback: (status: { enabled: boolean; available: boolean }) => void) => () => void
       }
       /** The machine's ToolHost supervisor (electron/toolhost-supervisor.ts):
-       *  status, the enable toggle, and the gateway WS URL / token fields.
+       *  status, the enable toggle, and the gateway WS URL / token fields
+       *  (the token itself never crosses: `tokenSet` reports whether one is
+       *  stored, and a patch's omitted token keeps it, `''` clears it).
        *  Plus P4: the browser-dependency probe (electron/browser-deps.ts) and
        *  the vault-prompt watcher (electron/toolhost-prompts.ts); plus P5: the
        *  Computer-Use probe (electron/toolhost-computer-use.ts). */
       toolhost?: {
-        getConfig: () => Promise<ToolhostConfig>
+        getConfig: () => Promise<ToolhostConfigWire>
         getStatus: () => Promise<ToolhostStatus>
-        setConfig: (patch: { token?: string; wsUrl?: string }) => Promise<ToolhostConfig>
+        setConfig: (patch: ToolhostConfigPatch) => Promise<ToolhostConfigWire>
         setEnabled: (enabled: boolean) => Promise<ToolhostStatus>
         onStatus: (callback: (status: ToolhostStatus) => void) => () => void
         browserCheck: () => Promise<BrowserDepsReport>

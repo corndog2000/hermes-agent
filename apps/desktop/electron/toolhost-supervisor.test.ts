@@ -24,6 +24,9 @@ interface FakeChild {
 interface Harness {
   children: FakeChild[]
   spawn: ReturnType<typeof vi.fn>
+  /** POSIX group signals the supervisor sent (never real ones). */
+  signals: Array<{ pgid: number; signal: string }>
+  treeKills: number[]
   logs: string[]
   statuses: ToolhostStatus[]
   supervisor: ReturnType<typeof createToolhostSupervisor>
@@ -71,8 +74,13 @@ function harness(overrides: Partial<Parameters<typeof createToolhostSupervisor>[
     return child as unknown as ChildProcess
   })
 
+  const signals: Array<{ pgid: number; signal: string }> = []
+  const treeKills: number[] = []
+
   const supervisor = createToolhostSupervisor({
     env: { LOCALRUN_TOKEN: 'tok', LOCALRUN_WS_URL: 'wss://gw/ws', LOCALRUN_DEVICE_NAME: 'laptop' },
+    forceKillProcessTree: pid => void treeKills.push(pid),
+    killGroup: (pgid, signal) => void signals.push({ pgid, signal }),
     log: message => logs.push(message),
     platform: 'linux',
     resolveRuntime: async () => RUNTIME,
@@ -81,7 +89,7 @@ function harness(overrides: Partial<Parameters<typeof createToolhostSupervisor>[
     ...overrides
   })
 
-  return { children, logs, spawn, statuses, supervisor }
+  return { children, logs, signals, spawn, statuses, supervisor, treeKills }
 }
 
 describe('toolhost supervisor', () => {
@@ -125,6 +133,7 @@ describe('toolhost supervisor', () => {
 
   it('merges toolhostEnv over process.env at spawn and re-reads it on every retry', async () => {
     let token = 'tok-1'
+
     const h = harness({
       env: { LOCALRUN_TOKEN: 'ambient-junk', SOME_OTHER_VAR: 'kept' },
       toolhostEnv: () => ({ LOCALRUN_TOKEN: token, LOCALRUN_WS_URL: 'wss://gw/ws' })
@@ -153,6 +162,7 @@ describe('toolhost supervisor', () => {
 
   it('awaits an async toolhostEnv provider per spawn — the remote ticket re-mints after an auth-refusal respawn', async () => {
     let tickets = 0
+
     const h = harness({
       toolhostEnv: async () => {
         await Promise.resolve()
@@ -232,16 +242,13 @@ describe('toolhost supervisor', () => {
   })
 
   it('stops the child (group SIGTERM) on disable and does not restart it', async () => {
-    const signals: Array<{ pgid: number; signal: NodeJS.Signals }> = []
     let spawned: FakeChild | null = null
+    const signals: Array<{ pgid: number; signal: string }> = []
 
     const h = harness({
       killGroup: (pgid, signal) => {
         signals.push({ pgid, signal })
-
-        if (pgid < 0) {
-          spawned?.exit(null, 'SIGTERM')
-        }
+        spawned?.exit(null, 'SIGTERM')
       }
     })
 
@@ -268,10 +275,75 @@ describe('toolhost supervisor', () => {
     const stopped = h.supervisor.stop()
 
     await vi.advanceTimersByTimeAsync(5_000)
-    expect(child.kill).toHaveBeenCalledWith('SIGKILL')
+    expect(h.signals).toEqual([
+      { pgid: -1001, signal: 'SIGTERM' },
+      { pgid: -1001, signal: 'SIGKILL' }
+    ])
     child.exit(null, 'SIGKILL')
     await stopped
     expect(h.supervisor.getStatus().pid).toBeNull()
+  })
+
+  it('tree-kills the child on Windows so its shells and browsers die with it', async () => {
+    const h = harness({ platform: 'win32' })
+
+    await h.supervisor.setEnabled(true)
+    const stopped = h.supervisor.setEnabled(false)
+
+    expect(h.treeKills).toEqual([1001])
+    h.children[0].exit(1)
+    await stopped
+    expect(h.supervisor.getStatus()).toMatchObject({ pid: null, state: 'disabled' })
+  })
+
+  it('never spawns when disable or quit lands while the dial env is still resolving', async () => {
+    let release = (): void => undefined
+
+    const h = harness({
+      toolhostEnv: () => {
+        const { promise, resolve } = Promise.withResolvers<Record<string, string>>()
+
+        release = () => resolve({ LOCALRUN_WS_URL: 'wss://gw/ws?ticket=t' })
+
+        return promise
+      }
+    })
+
+    const enabling = h.supervisor.setEnabled(true)
+
+    await vi.advanceTimersByTimeAsync(0)
+    await h.supervisor.setEnabled(false)
+    release()
+    await enabling
+    expect(h.spawn).not.toHaveBeenCalled()
+    expect(h.supervisor.getStatus()).toMatchObject({ pid: null, state: 'disabled' })
+
+    // The quit teardown's bare stop() wins the same race while still enabled.
+    const restarting = h.supervisor.setEnabled(true)
+
+    await vi.advanceTimersByTimeAsync(0)
+    await h.supervisor.stop()
+    release()
+    await restarting
+    expect(h.spawn).not.toHaveBeenCalled()
+  })
+
+  it('settles at unconfigured without respawning when there is no URL to dial', async () => {
+    const h = harness({ toolhostEnv: async () => null })
+
+    await h.supervisor.setEnabled(true)
+    expect(h.supervisor.getStatus()).toMatchObject({ lastError: expect.stringContaining('no gateway URL'), state: 'unconfigured' })
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(h.spawn).not.toHaveBeenCalled()
+  })
+
+  it('keeps a WS ticket in the child output out of the log', async () => {
+    const h = harness()
+
+    await h.supervisor.setEnabled(true)
+    h.children[0].stderr.push('connecting to wss://gw/ws?ticket=abc123&x=1\n')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(h.logs).toContain('[toolhost] connecting to wss://gw/ws?ticket=<redacted>&x=1')
   })
 
   it('treats spawn ENOENT as unconfigured and retries no more until re-enable', async () => {

@@ -1192,7 +1192,14 @@ export const en: Translations = {
       toolhostWsUrlLabel: 'Gateway WebSocket URL',
       toolhostTokenLabel: 'Token',
       toolhostTokenPlaceholder: 'Plugin token from the gateway',
-      toolhostStateRunning: pid => `Running (PID ${pid}) — listening for tool calls from the gateway`,
+      toolhostTokenSet: 'A token is saved on this machine.',
+      toolhostTokenUnset: 'No token saved.',
+      toolhostTokenReplacePlaceholder: 'Enter a new token to replace the saved one',
+      toolhostTokenClear: 'Clear token',
+      toolhostStateRunning: pid =>
+        pid === null
+          ? 'Running — listening for tool calls from the gateway'
+          : `Running (PID ${pid}) — listening for tool calls from the gateway`,
       toolhostStateStarting: 'Starting…',
       toolhostStateBackoff: (attempts, lastError) =>
         `Restarting (attempt ${attempts})${lastError ? ` — ${lastError}` : ''}`,
@@ -1284,7 +1291,8 @@ export const en: Translations = {
       password: 'Password',
       saveAndFill: 'Save & fill',
       unlock: 'Unlock',
-      submitCode: 'Use code'
+      submitCode: 'Use code',
+      answerFailed: 'Could not send your answer to the gateway'
     },
     hudModifier: {
       title: 'Tap to summon HUD',
@@ -4287,7 +4295,9 @@ export const en: Translations = {
       planUsageTitle: (used, resetsIn) =>
         `${used} of your plan's usage used${resetsIn ? ` · resets in ${resetsIn}` : ''} · open Billing`,
       toolhost: {
+        attempt: attempts => `attempt ${attempts}`,
         backoff: 'Tool host restarting',
+        pid: pid => `PID ${pid}`,
         running: 'Tool host running on this machine',
         starting: 'Tool host starting',
         stopped: 'Tool host stopped',

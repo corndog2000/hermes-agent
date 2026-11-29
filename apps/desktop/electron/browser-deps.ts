@@ -61,7 +61,6 @@ interface RunResult {
   code: number | null
   stdout: string
   stderr: string
-  killed: boolean
 }
 
 function parseReport(raw: string): BrowserDepsReport | null {
@@ -82,7 +81,10 @@ export function createBrowserDepsManager(deps: BrowserDepsDeps): BrowserDepsMana
   const checkTimeoutMs = deps.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS
   const listeners = new Set<(progress: BrowserDepsProgress) => void>()
   let installChild: ChildProcess | null = null
+  let installing = false
   let checking = false
+  /** Bumped by stop(): a run still resolving its runtime must not spawn after. */
+  let stops = 0
 
   const emitProgress = (progress: BrowserDepsProgress): void => {
     for (const listener of listeners) {
@@ -91,7 +93,12 @@ export function createBrowserDepsManager(deps: BrowserDepsDeps): BrowserDepsMana
   }
 
   async function spawnDeps(argv: string[], onEvent?: (event: Record<string, unknown>) => void): Promise<RunResult> {
+    const stopsBefore = stops
     const runtime = await deps.resolveRuntime()
+
+    if (stops !== stopsBefore) {
+      throw new Error('The dependency probe was stopped.')
+    }
 
     if (!runtime) {
       throw new Error('No Hermes Python runtime on this machine — install Hermes Desktop or point the ToolHost at a source checkout first.')
@@ -166,7 +173,7 @@ export function createBrowserDepsManager(deps: BrowserDepsDeps): BrowserDepsMana
       }
 
       // First settle wins (a timeout reject already closed this promise).
-      resolve({ code, killed: child.signalCode !== null, stderr: stderr.slice(-STDERR_TAIL_CHARS), stdout })
+      resolve({ code, stderr: stderr.slice(-STDERR_TAIL_CHARS), stdout })
     })
 
     if (subcommand === 'install') {
@@ -200,37 +207,45 @@ export function createBrowserDepsManager(deps: BrowserDepsDeps): BrowserDepsMana
     },
 
     async install(withNode: boolean): Promise<BrowserDepsReport> {
-      if (installChild) {
+      // Set before the first await: two back-to-back calls (double click, two
+      // windows) must not both reach the spawn.
+      if (installing) {
         throw new Error('A browser dependency install is already running.')
       }
 
-      const argv = withNode ? ['deps', 'install', '--with-node'] : ['deps', 'install']
-      const outcome: { error?: string; report?: BrowserDepsReport } = {}
+      installing = true
 
-      const result = await spawnDeps(argv, event => {
-        // Live JSONL events: progress streams to the renderer as the child prints.
-        if (event.event === 'progress') {
-          emitProgress({
-            package: String(event.package ?? ''),
-            stage: String(event.stage ?? ''),
-            done: Number(event.done ?? 0),
-            total: Number(event.total ?? 0),
-            label: String(event.label ?? '')
-          })
-        } else if (event.event === 'error') {
-          outcome.error = `${event.package}: ${event.error}`
-        } else if (event.event === 'report') {
-          outcome.report = event as unknown as BrowserDepsReport
+      try {
+        const argv = withNode ? ['deps', 'install', '--with-node'] : ['deps', 'install']
+        const outcome: { error?: string; report?: BrowserDepsReport } = {}
+
+        const result = await spawnDeps(argv, event => {
+          // Live JSONL events: progress streams to the renderer as the child prints.
+          if (event.event === 'progress') {
+            emitProgress({
+              package: String(event.package ?? ''),
+              stage: String(event.stage ?? ''),
+              done: Number(event.done ?? 0),
+              total: Number(event.total ?? 0),
+              label: String(event.label ?? '')
+            })
+          } else if (event.event === 'error') {
+            outcome.error = `${event.package}: ${event.error}`
+          } else if (event.event === 'report') {
+            outcome.report = event as unknown as BrowserDepsReport
+          }
+        })
+
+        if (result.code !== 0 || !outcome.report) {
+          const detail = outcome.error ?? result.stderr.trim().slice(-400)
+          deps.log(`[toolhost] deps install failed (code ${result.code}): ${detail}`)
+          throw new Error(detail || `The installer exited with code ${result.code ?? 'unknown'}.`)
         }
-      })
 
-      if (result.code !== 0 || !outcome.report) {
-        const detail = outcome.error ?? result.stderr.trim().slice(-400) ?? ''
-        deps.log(`[toolhost] deps install failed (code ${result.code}): ${detail}`)
-        throw new Error(detail || `The installer exited with code ${result.code ?? 'unknown'}.`)
+        return outcome.report
+      } finally {
+        installing = false
       }
-
-      return outcome.report
     },
 
     onProgressChanged: listener => {
@@ -242,6 +257,7 @@ export function createBrowserDepsManager(deps: BrowserDepsDeps): BrowserDepsMana
     },
 
     stop(): void {
+      stops++
       const child = installChild
       installChild = null
 

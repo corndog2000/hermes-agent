@@ -98,7 +98,10 @@ export function createComputerUseManager(deps: ComputerUseDeps): ComputerUseMana
   const checkTimeoutMs = deps.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS
   const listeners = new Set<(event: ComputerUseEvent) => void>()
   let runningChild: ChildProcess | null = null
+  let running = false
   let checking = false
+  /** Bumped by stop(): a run still resolving its runtime must not spawn after. */
+  let stops = 0
 
   const emit = (event: ComputerUseEvent): void => {
     for (const listener of listeners) {
@@ -107,7 +110,12 @@ export function createComputerUseManager(deps: ComputerUseDeps): ComputerUseMana
   }
 
   async function spawnComputerUse(argv: string[], onEvent?: (event: Record<string, unknown>) => void): Promise<RunResult> {
+    const stopsBefore = stops
     const runtime = await deps.resolveRuntime()
+
+    if (stops !== stopsBefore) {
+      throw new Error('The Computer Use probe was stopped.')
+    }
 
     if (!runtime) {
       throw new Error('No Hermes Python runtime on this machine — install Hermes Desktop or point the ToolHost at a source checkout first.')
@@ -212,20 +220,28 @@ export function createComputerUseManager(deps: ComputerUseDeps): ComputerUseMana
   }
 
   async function runLong(subcommand: 'grant' | 'install'): Promise<ComputerUseReport> {
-    if (runningChild) {
+    // Set before the first await: two back-to-back calls (double click, two
+    // windows) must not both reach the spawn.
+    if (running) {
       throw new Error('A Computer Use install or grant is already running.')
     }
 
-    const outcome: { error?: string; report?: ComputerUseReport } = {}
-    const result = await spawnComputerUse(['computer-use', subcommand], event => handleEvent(event, outcome))
+    running = true
 
-    if (!outcome.report) {
-      const detail = outcome.error || result.stderr.trim().slice(-400) || `The ${subcommand} exited with code ${result.code ?? 'unknown'}.`
-      deps.log(`[toolhost] computer-use ${subcommand} failed (code ${result.code}): ${detail}`)
-      throw new Error(detail)
+    try {
+      const outcome: { error?: string; report?: ComputerUseReport } = {}
+      const result = await spawnComputerUse(['computer-use', subcommand], event => handleEvent(event, outcome))
+
+      if (!outcome.report) {
+        const detail = outcome.error || result.stderr.trim().slice(-400) || `The ${subcommand} exited with code ${result.code ?? 'unknown'}.`
+        deps.log(`[toolhost] computer-use ${subcommand} failed (code ${result.code}): ${detail}`)
+        throw new Error(detail)
+      }
+
+      return outcome.report
+    } finally {
+      running = false
     }
-
-    return outcome.report
   }
 
   return {
@@ -264,6 +280,7 @@ export function createComputerUseManager(deps: ComputerUseDeps): ComputerUseMana
     },
 
     stop(): void {
+      stops++
       const child = runningChild
       runningChild = null
 

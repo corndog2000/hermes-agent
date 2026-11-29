@@ -600,6 +600,8 @@ import { registerTerminalIpc } from './terminal-ipc'
 import { looksBinary, PREVIEW_LANGUAGE_BY_EXT, registerTextPreviewIpc, TEXT_PREVIEW_MAX_BYTES } from './text-preview-ipc'
 import { applyTitleBarOverlay, isHexColor, nativeOverlayWidth, titleBarOverlayOptions } from './titlebar-overlay-width'
 import { createToolhostBoot } from './toolhost-boot'
+import { rewriteToolhostToken } from './toolhost-config'
+import { resolveToolhostDial } from './toolhost-dial'
 import {
   applyWindowsBackdrop,
   defaultTranslucencyState,
@@ -1341,6 +1343,8 @@ const DESKTOP_INSTALLATION_PATH = path.join(app.getPath('userData'), 'desktop-in
 const DESKTOP_UPDATE_CONFIG_PATH = path.join(app.getPath('userData'), 'updates.json')
 const DESKTOP_WINDOW_STATE_PATH = path.join(app.getPath('userData'), 'window-state.json')
 const DESKTOP_BACKEND_OWNERSHIP_PATH = path.join(app.getPath('userData'), 'backend-ownership.json')
+const TOOLHOST_OWNERSHIP_PATH = path.join(app.getPath('userData'), 'toolhost-ownership.json')
+const TOOLHOST_TOKEN_PATH = path.join(app.getPath('userData'), 'toolhost-token.json')
 const DESKTOP_MANAGED_SSH_RECOVERY_PATH = path.join(app.getPath('userData'), 'managed-ssh-update-recovery.json')
 // active-profile.json records which Hermes profile the desktop launches its
 // local backend as. When set, startHermes() passes `hermes --profile <name>
@@ -7776,7 +7780,8 @@ function rewriteAllStoredSecrets(shouldRewrite: (secret: any) => boolean, reenco
     // Missing/corrupt native token store: nothing to rewrite.
   }
 
-  return touched
+  // ToolHost dial token (toolhost-config.ts).
+  return rewriteToolhostToken({ tokenFile: TOOLHOST_TOKEN_PATH, writeSecretFile: writeSecretFileAtomic }, shouldRewrite, reencode) || touched
 }
 
 /**
@@ -8088,34 +8093,17 @@ function installRemoteHeaderRulesOnSession(sess) {
 
       // Dev-server runs only: gateway deployments fronting the WS endpoint commonly
       // reject an upgrade whose Origin names the Vite dev server (the packaged app
-      // presents `file://`, which is allowlisted; a loopback dev origin is not a
-      // deployment-trustable identity and edge policy 403s it before open — the
-      // "WebSocket error before open" boot failure). Upstream already drops Origin
-      // on native one-use dials for the same reason; extend that to remote WS dials
-      // when the renderer itself is a dev server. Loopback targets are untouched.
-      if (DEV_SERVER && details.resourceType === 'webSocket') {
-        try {
-          const host = new URL(details.url).hostname
+      // presents the allowlisted `file://`), the "WebSocket error before open" boot
+      // failure. Drop Origin on remote WS dials then, as native one-use dials do;
+      // the remote headers still apply. Loopback targets are untouched.
+      const stripOrigin = DEV_SERVER && details.resourceType === 'webSocket' && !/^wss?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(details.url)
 
-          if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]') {
-            const headers = { ...details.requestHeaders }
+      const requestHeaders = stripOrigin
+        ? Object.fromEntries(Object.entries(details.requestHeaders).filter(([key]) => key.toLowerCase() !== 'origin'))
+        : details.requestHeaders
 
-            for (const key of Object.keys(headers)) {
-              if (key.toLowerCase() === 'origin') {
-                delete headers[key]
-              }
-            }
-
-            callback({ requestHeaders: headers })
-
-            return
-          }
-        } catch {
-          // Malformed URL: fall through to the normal remote-header path.
-        }
-      }
-
-      applyRemoteRequestHeaders(details, callback, headersForRemoteRequest, injectedByRequest)
+      // An empty response keeps the original headers, so a stripped request answers with its own.
+      applyRemoteRequestHeaders({ ...details, requestHeaders }, response => callback(stripOrigin && !response.requestHeaders ? { requestHeaders } : response), headersForRemoteRequest, injectedByRequest)
     })
 
     const forgetInjected = (details: { id?: number }) => {
@@ -11129,11 +11117,11 @@ const backendShutdown = createBackendShutdownCoordinator(async (): Promise<void>
   const primaryStop = teardownPrimaryBackendAndWait(backendTeardownOptions('quit'))
   const pooledStops = stopAllPoolBackends()
 
-  // Bounded: a backend that ignores SIGTERM must not wedge app quit (main's 7 s teardown budget).
   // The ToolHost child is ours outright — it dies with the app, never survives as an orphan.
-  await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhost.supervisor.stop()], 7_000)
   toolhost.browserDeps.stop()
   toolhost.computerUse.stop()
+  // Bounded: a backend that ignores SIGTERM must not wedge app quit (main's 7 s teardown budget).
+  await waitForTeardown([localShutdown, primaryStop, pooledStops, toolhost.supervisor.stop()], 7_000)
 
   reapInstallRootedStragglers(Number.isInteger(primary?.pid) ? [primary.pid] : [])
 
@@ -11566,6 +11554,8 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
   })
 
   backendConnectionState.setPromise(connectionAttempt, connectionPromise)
+  // A ToolHost waiting for somewhere to dial follows the gateway that just came up.
+  void connectionPromise.then(() => toolhost.retryDial(), () => undefined)
 
   return connectionPromise
 }
@@ -14145,6 +14135,7 @@ ipcMain.handle('hermes:connections:set-primary', async (_event, id) => {
   assertCanMutateManagedPrimaryRouting()
   const registry = setPrimaryConnection(readDesktopConnectionsRegistry(), String(id || ''))
   writeDesktopConnectionsRegistry(registry)
+  void toolhost.refollowGateway()
 
   return { ok: true, registry: sanitizeConnectionsRegistry(registry) }
 })
@@ -14873,6 +14864,8 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
   // logout, and a later login must not be erased when cookie clearing settles.
   nativeAccessTokenCoordinator.clearTokens(baseUrl)
   await clearOauthSession(baseUrl)
+  // A ToolHost following this gateway must drop the signed-out credentials.
+  void toolhost.refollowGateway()
 
   // Report against the SAME liveness notion the Settings indicator uses
   // (AT-or-RT cookie, or a native token) so a logout that left any session
@@ -14981,6 +14974,7 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
     }
 
     sendConnectionApplied()
+    void toolhost.refollowGateway()
   }
 
   const notifyApplied = key ? sendConnectionApplied : applyPrimaryRoute
@@ -15858,131 +15852,42 @@ ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
 registerClipboardTextIpc(ipcMain, clipboard)
 
 // ─── ToolHost (fork: `python -m toolhost` device-side tool runner) ─────────
-// The supervisor, the two probes and the settings IPC are dependency-injected in
-// toolhost-boot.ts; main supplies the machine facts and owns the lifecycle calls
-// (the boot toggle below, the quit teardown in `backendShutdown`).
-// Active backend connection for the ToolHost child: the primary registry
-// connection, whatever its auth mode (local or remote). It feeds the
-// per-spawn dial-URL auto-population below, the OAuth ticket mint and the
-// session-header bridge.
-const toolhostBackendConnection = async () => {
-  try {
-    const registry = readDesktopConnectionsRegistry()
-    const connectionId = String(registry.primary ?? '').trim()
-
-    if (!connectionId) {
-      return null
-    }
-
-    const connection = await ensureRegistryBackend(connectionId, null)
-
-    if (!connection || !connection.baseUrl) {
-      return null
-    }
-
-    return connection
-  } catch (error) {
-    rememberLog(`[toolhost] backend connection resolve failed; dialing unsigned: ${error instanceof Error ? error.message : String(error)}`)
-
-    return null
-  }
-}
-
+// The supervisor, the two probes, the settings IPC (toolhost-boot.ts) and the
+// dial derivation (toolhost-dial.ts) are dependency-injected; main supplies the
+// machine facts and owns the lifecycle calls (the boot toggle, the
+// gateway-follow hooks, the quit teardown in `backendShutdown`).
 const toolhost = createToolhostBoot({
   activeHermesRoot: ACTIVE_HERMES_ROOT,
-  crypto: {
-    encrypt: plain => safeStorage.encryptString(plain).toString('base64'),
-    decrypt: sealed => safeStorage.decryptString(Buffer.from(sealed, 'base64'))
-  },
   env: process.env,
+  forceKillProcessTree,
   hermesHome: HERMES_HOME,
   ipcMain,
   isPackaged: IS_PACKAGED,
   isSourceRoot: isHermesSourceRoot,
   log: rememberLog,
+  ownershipFile: TOOLHOST_OWNERSHIP_PATH,
+  resolveDial: persistedUrl =>
+    resolveToolhostDial(persistedUrl, {
+      localRunWsUrl: buildLocalRunWsUrl,
+      log: rememberLog,
+      matchesBaseUrl: remoteRequestMatchesBaseUrl,
+      mintWsTicket: mintGatewayWsTicket,
+      nativeAccessToken: ensureNativeAccessToken,
+      // Passive: an existing connection's baseUrl/headers only, never a spawn
+      // or SSH bootstrap; not warm yet means nowhere to dial (yet).
+      primaryConnection: async () => {
+        const connectionId = String(readDesktopConnectionsRegistry().primary ?? '').trim()
+
+        return connectionId ? ensureRegistryBackend(connectionId, null, '', { passive: true }).catch(() => null) : null
+      },
+      remoteHeaders: headersForRemoteRequest,
+      sanitizeHeader: sanitizeRemoteHeaderValue,
+      sessionCookie: baseUrl => remoteSessionCookies.cookieHeaderFor(resolveOauthPartitionForUrl(baseUrl), baseUrl)
+    }),
+  secrets: { decrypt: decryptDesktopSecret, encrypt: plain => encryptDesktopSecret(plain) },
   sourceRepoRoot: SOURCE_REPO_ROOT,
-  // Auto-populated dial URL + remote-OAuth single sign-in: with no persisted
-  // dial URL, the child dials the local-run plugin endpoint of the app's
-  // ACTIVE backend (local or remote), so the ToolHost follows the gateway the
-  // user is chatting through instead of the package's localhost default.
-  // When the dialed URL points at an OAuth remote, mint that connection's
-  // single-use WS ticket through the app's sign-in and ride it on the URL —
-  // the child needs no credential of its own. The proxy in front of the
-  // gateway challenges every WS upgrade, so the child also dials with the
-  // same session headers the app rides on its own gateway socket. A refused
-  // handshake exits the child (75), the supervisor respawns, and this
-  // callback re-derives and re-mints per spawn.
-  decorateWsUrl: async (wsUrl) => {
-    const connection = await toolhostBackendConnection()
-    const dialed = String(wsUrl || '').trim() || (connection ? buildLocalRunWsUrl(connection.baseUrl) : '')
-
-    if (!dialed) {
-      return dialed
-    }
-
-    if (!connection || connection.authMode !== 'oauth' || !remoteRequestMatchesBaseUrl(dialed, connection.baseUrl)) {
-      return dialed
-    }
-
-    try {
-      const ticket = await mintGatewayWsTicket(connection.baseUrl, connection.headers ?? {})
-
-      return `${dialed}${dialed.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(ticket)}`
-    } catch (error) {
-      rememberLog(`[toolhost] remote WS ticket mint failed; dialing without it: ${error instanceof Error ? error.message : String(error)}`)
-
-      return dialed
-    }
-  },
-  // The child's handshake must carry what Chromium's own gateway socket
-  // carries: the connection's stored headers PLUS the live session cookies
-  // (Chromium adds those internally — the python child gets no cookie jar).
-  // The reverse proxy in front of a remote gateway gates every WS upgrade on
-  // the dashboard session, so without the Cookie header the upgrade dies at
-  // the proxy (403) and the poll fallback dies at the gateway (401).
-  wsHeaders: async () => {
-    const connection = await toolhostBackendConnection()
-
-    if (!connection) {
-      return {}
-    }
-
-    const headers: Record<string, string> = { ...(connection.headers ?? {}) }
-
-    try {
-      // Same credential bag the ticket mint rides: the native-flow bearer is
-      // the session (native-oauth-tokens, never a partition jar cookie — the
-      // cookieless flow keeps no jar), refreshed on demand like every other
-      // remote REST call does.
-      const bearer = await ensureNativeAccessToken(connection.baseUrl)
-
-      if (bearer) {
-        headers.Authorization = sanitizeRemoteHeaderValue(`Bearer ${bearer}`)
-      }
-
-      // Configured per-connection/proxy headers ride too (same resolution
-      // headersForRemoteRequest gives the app's own remote requests).
-      for (const [name, value] of Object.entries(headersForRemoteRequest(connection.baseUrl))) {
-        if (headers[name] === undefined) {
-          headers[name] = sanitizeRemoteHeaderValue(String(value))
-        }
-      }
-
-      const partition = resolveOauthPartitionForUrl(connection.baseUrl)
-      const mirrored = remoteSessionCookies.cookieHeaderFor(partition, connection.baseUrl)
-
-      if (mirrored && headers.Cookie === undefined) {
-        headers.Cookie = sanitizeRemoteHeaderValue(mirrored)
-      }
-
-      rememberLog(`[toolhost] dial headers: names=[${Object.keys(headers).join(',')}]`)
-    } catch (error) {
-      rememberLog(`[toolhost] dial header build failed; spawning bare: ${error instanceof Error ? error.message : String(error)}`)
-    }
-
-    return headers
-  },
-  spawn
+  spawn,
+  tokenFile: TOOLHOST_TOKEN_PATH
 })
 
 // Save dialogs: the path picker (profile export) and /save's main-process write (save-text-file.ts).
@@ -17428,8 +17333,7 @@ app.whenReady().then(async () => {
   registerPowerResumeListeners()
   keepAwake.restore()
   void minimizeToTray.start()
-  // ToolHost: honor the persisted toggle without blocking boot. The LOCALRUN_*
-  // env is published either way — see toolhost-boot.ts.
+  // ToolHost: honor the persisted toggle without blocking boot (toolhost-boot.ts).
   toolhost.startIfPersistedEnabled()
 
   mainProcessLagWatchdog.start()
@@ -17741,7 +17645,8 @@ app.on('before-quit', event => {
 
   const backendNeedsWait = backendQuitNeedsWait({
     connectionPending: backendConnectionState.getPendingPromise() !== null || localBackendLifecycle.hasPending(),
-    processAttached: backendConnectionState.getProcess() !== null,
+    // A remote-only connection still owns a ToolHost child to wait for.
+    processAttached: backendConnectionState.getProcess() !== null || toolhost.supervisor.getStatus().pid !== null,
     shutdownPending: backendShutdown.isPending()
   })
 

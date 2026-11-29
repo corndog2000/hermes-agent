@@ -1243,7 +1243,12 @@ export const zhOverrides = {
       toolhostWsUrlLabel: '网关 WebSocket URL',
       toolhostTokenLabel: '令牌',
       toolhostTokenPlaceholder: '网关处插件的令牌',
-      toolhostStateRunning: pid => `运行中（PID ${pid}）— 正在监听网关的工具调用`,
+      toolhostTokenSet: '此电脑上已保存令牌。',
+      toolhostTokenUnset: '尚未保存令牌。',
+      toolhostTokenReplacePlaceholder: '输入新令牌以替换已保存的令牌',
+      toolhostTokenClear: '清除令牌',
+      toolhostStateRunning: pid =>
+        pid === null ? '运行中 — 正在监听网关的工具调用' : `运行中（PID ${pid}）— 正在监听网关的工具调用`,
       toolhostStateStarting: '正在启动…',
       toolhostStateBackoff: (attempts, lastError) => `正在重启（第 ${attempts} 次）${lastError ? ` — ${lastError}` : ''}`,
       toolhostStateStopped: '已停止',
@@ -1329,7 +1334,8 @@ export const zhOverrides = {
       password: '密码',
       saveAndFill: '保存并填充',
       unlock: '解锁',
-      submitCode: '使用验证码'
+      submitCode: '使用验证码',
+      answerFailed: '无法将你的回答发送到网关'
     },
     hudModifier: {
       title: '轻按唤出 HUD',
@@ -4125,7 +4131,9 @@ export const zhOverrides = {
       cacheHitRateTitle: '本会话的提示缓存命中率 — 缓存 token 更便宜，越高越省',
       tokensPerSecondTitle: '每秒输出 token 数，取最近 10 次模型调用的平均值',
       toolhost: {
+        attempt: attempts => `第 ${attempts} 次尝试`,
         backoff: '工具主机正在重启',
+        pid: pid => `PID ${pid}`,
         running: '工具主机正在此电脑上运行',
         starting: '工具主机正在启动',
         stopped: '工具主机已停止',

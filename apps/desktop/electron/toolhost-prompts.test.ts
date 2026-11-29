@@ -24,9 +24,9 @@ describe('filterOwnPrompts', () => {
     expect(filterOwnPrompts(rows, 'dev-mine')).toEqual([PROMPT])
   })
 
-  it('shows everything when this machine has no device id yet', () => {
+  it('shows nothing when this machine has no device id yet: another laptop\'s prompt is not ours', () => {
     const rows = [PROMPT, { ...PROMPT, device_id: 'dev-other', prompt_id: 'p-2' }]
-    expect(filterOwnPrompts(rows, null).map(p => p.prompt_id)).toEqual(['p-1', 'p-2'])
+    expect(filterOwnPrompts(rows, null)).toEqual([])
   })
 
   it('accepts every prompt kind and rejects a non-array body', () => {

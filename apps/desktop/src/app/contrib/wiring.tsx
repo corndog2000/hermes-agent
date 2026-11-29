@@ -933,8 +933,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     profile: activeGatewayProfile
   })
 
-  // Focus-claims the active chat session to this machine's local-run device
-  // (local-run plugin api: explicit claim → last-used → default → gateway).
+  // The last-focused window claims its active chat session for this machine's
+  // local-run device while its ToolHost runs and the gateway lists it online.
   useLocalRunSessionClaim({
     enabled: gatewayState === 'open' && !isAuxiliaryWindow(),
     sessionKey: selectedStoredSessionId

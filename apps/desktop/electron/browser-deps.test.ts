@@ -183,8 +183,10 @@ describe('browser-deps install', () => {
   it('a second concurrent install is refused', async () => {
     const h = harness()
     const first = h.manager.install(false)
-    await flush()
+    // No flush between the calls: a double click lands both before any await settles.
     await expect(h.manager.install(false)).rejects.toThrow(/already running/)
+    await flush()
+    expect(h.spawn).toHaveBeenCalledTimes(1)
     h.children[0].writeStdout('{"event":"report","harness":true,"chromium":"x","node":null,"store_root":null,"free_bytes":null,"estimated_bytes":0,"missing":[],"ready":true}\n')
     h.children[0].close(0)
     await expect(first).resolves.toBeTruthy()

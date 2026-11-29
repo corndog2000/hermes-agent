@@ -50,11 +50,11 @@ export function useToolhostStatusbarItem(): StatusbarItem {
   const parts = [c[state === 'disabled' ? 'stopped' : state]]
 
   if ((state === 'running' || state === 'starting') && status?.pid) {
-    parts.push(`PID ${status.pid}`)
+    parts.push(c.pid(status.pid))
   }
 
   if (state === 'backoff' && status && status.attempts > 1) {
-    parts.push(`×${status.attempts}`)
+    parts.push(c.attempt(status.attempts))
   }
 
   if (state === 'backoff' && status?.lastError) {

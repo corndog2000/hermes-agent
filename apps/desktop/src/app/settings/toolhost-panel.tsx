@@ -2,7 +2,10 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { ErrorBanner } from '@/components/ui/error-state'
 import { Input } from '@/components/ui/input'
+import { LogView } from '@/components/ui/log-view'
 import { type Translations, useI18n } from '@/i18n'
 import { notifyError } from '@/store/notifications'
 import {
@@ -27,6 +30,7 @@ import {
 } from '@/store/toolhost'
 
 import type { ComputerUseCheck, ComputerUseEvent, ComputerUseReport } from '../../../electron/toolhost-computer-use'
+import type { ToolhostConfigPatch } from '../../../electron/toolhost-config'
 import type { ToolhostStatus } from '../../../electron/toolhost-supervisor'
 
 import { ToggleRow } from './primitives'
@@ -40,7 +44,6 @@ export function ToolhostPanel() {
   const status = useStore($toolhostStatus)
   const config = useStore($toolhostConfig)
   const [saving, setSaving] = useState(false)
-  const revision = useRef(0)
 
   useEffect(() => {
     connectToolhost()
@@ -51,15 +54,10 @@ export function ToolhostPanel() {
   }
 
   const saveEnabled = async (enabled: boolean) => {
-    const version = ++revision.current
     setSaving(true)
 
     try {
-      const next = await setToolhostEnabled(enabled)
-
-      if (revision.current === version && next) {
-        $toolhostStatus.set(next)
-      }
+      await setToolhostEnabled(enabled)
     } catch (error) {
       notifyError(error, c.autosaveFailed)
     } finally {
@@ -67,21 +65,16 @@ export function ToolhostPanel() {
     }
   }
 
-  const saveField = async (patch: { token?: string; wsUrl?: string }) => {
-    const version = ++revision.current
-
+  const saveField = async (patch: ToolhostConfigPatch) => {
     try {
-      const next = await setToolhostConfig(patch)
-
-      if (revision.current === version) {
-        $toolhostConfig.set(next)
-      }
+      await setToolhostConfig(patch)
     } catch (error) {
       notifyError(error, c.autosaveFailed)
     }
   }
 
   const unconfigured = status?.state === 'unconfigured'
+  const tokenSet = config?.tokenSet === true
 
   return (
     <>
@@ -113,17 +106,27 @@ export function ToolhostPanel() {
             <span className="text-[length:var(--conversation-caption-font-size)] font-medium text-foreground">
               {c.toolhostTokenLabel}
             </span>
-            <ToolhostField
+            <ToolhostTokenField
               onCommit={token => void saveField({ token })}
-              placeholder={c.toolhostTokenPlaceholder}
-              seed={config?.token ?? ''}
-              type="password"
+              placeholder={tokenSet ? c.toolhostTokenReplacePlaceholder : c.toolhostTokenPlaceholder}
             />
           </label>
+          <div className="flex items-center gap-2 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+            {tokenSet ? c.toolhostTokenSet : c.toolhostTokenUnset}
+            {tokenSet && (
+              <Button onClick={() => void saveField({ token: '' })} size="sm" variant="outline">
+                {c.toolhostTokenClear}
+              </Button>
+            )}
+          </div>
         </div>
       )}
     </>
   )
+}
+
+function reasonText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason)
 }
 
 /** Save-on-blur text field seeded from the store; re-seeds when the store value
@@ -162,12 +165,34 @@ function ToolhostField({
   )
 }
 
+/** The token is write-only: main never shares it with the renderer, so the
+ *  field starts empty and a non-empty entry replaces the stored token on blur. */
+function ToolhostTokenField({ onCommit, placeholder }: { onCommit: (token: string) => void; placeholder: string }) {
+  const [value, setValue] = useState('')
+
+  return (
+    <Input
+      autoComplete="off"
+      onBlur={() => {
+        if (value) {
+          onCommit(value)
+          setValue('')
+        }
+      }}
+      onChange={event => setValue(event.target.value)}
+      placeholder={placeholder}
+      type="password"
+      value={value}
+    />
+  )
+}
+
 function toolhostStatusLine(t: Translations, status: ToolhostStatus): string {
   const c = t.settings.config
 
   switch (status.state) {
     case 'running':
-      return c.toolhostStateRunning(status.pid ?? 0)
+      return c.toolhostStateRunning(status.pid)
 
     case 'starting':
       return c.toolhostStateStarting
@@ -207,13 +232,19 @@ function BrowserDepsSection() {
   const [includeNode, setIncludeNode] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  // One automatic probe per mount, read from the atoms at mount: a failed probe
+  // leaves the report null, and re-probing on every `checking` flip would spin.
+  // Retry stays manual.
   useEffect(() => {
-    if (!report && !checking) {
-      checkBrowserDeps().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : String(reason))
-      })
+    if (!$browserDeps.get() && !$browserDepsChecking.get()) {
+      checkBrowserDeps().catch((reason: unknown) => setError(reasonText(reason)))
     }
-  }, [report, checking])
+  }, [])
+
+  const retry = () => {
+    setError(null)
+    checkBrowserDeps().catch((reason: unknown) => setError(reasonText(reason)))
+  }
 
   const runInstall = async () => {
     setInstalling(true)
@@ -222,7 +253,7 @@ function BrowserDepsSection() {
     try {
       await installBrowserDeps(includeNode)
     } catch (reason: unknown) {
-      setError(reason instanceof Error ? reason.message : String(reason))
+      setError(reasonText(reason))
     } finally {
       setInstalling(false)
     }
@@ -236,8 +267,8 @@ function BrowserDepsSection() {
     return (
       <div className="grid gap-1.5">
         <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostBrowserTitle}</div>
-        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error ?? c.toolhostBrowserUnknown}</div>
-        <Button onClick={() => void checkBrowserDeps().catch(() => undefined)} size="sm" variant="outline">
+        <ErrorBanner>{error ?? c.toolhostBrowserUnknown}</ErrorBanner>
+        <Button onClick={retry} size="sm" variant="outline">
           {c.toolhostBrowserRetry}
         </Button>
       </div>
@@ -273,7 +304,7 @@ function BrowserDepsSection() {
       )}
       {report.node === null && (
         <label className="flex items-center gap-2 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-          <input checked={includeNode} onChange={event => setIncludeNode(event.target.checked)} type="checkbox" />
+          <Checkbox checked={includeNode} onCheckedChange={checked => setIncludeNode(checked === true)} />
           {c.toolhostBrowserWithNode}
         </label>
       )}
@@ -282,7 +313,7 @@ function BrowserDepsSection() {
           {c.toolhostBrowserProgress(progress.package, progress.stage, progress.total > 0 ? Math.min(100, Math.round((progress.done / progress.total) * 100)) : 0)}
         </div>
       )}
-      {error && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error}</div>}
+      {error && <ErrorBanner>{error}</ErrorBanner>}
       <Button disabled={installing || (missing.length === 0 && !(includeNode && report.node === null))} onClick={() => void runInstall()} size="sm" variant="outline">
         {installing ? c.toolhostBrowserInstalling : c.toolhostBrowserInstall}
       </Button>
@@ -308,13 +339,17 @@ function ComputerUseSection() {
   const [busy, setBusy] = useState<'grant' | 'install' | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  // One automatic probe per mount (see BrowserDepsSection).
   useEffect(() => {
-    if (!report && !checking) {
-      checkComputerUse().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : String(reason))
-      })
+    if (!$computerUse.get() && !$computerUseChecking.get()) {
+      checkComputerUse().catch((reason: unknown) => setError(reasonText(reason)))
     }
-  }, [report, checking])
+  }, [])
+
+  const recheck = () => {
+    setError(null)
+    checkComputerUse().catch((reason: unknown) => setError(reasonText(reason)))
+  }
 
   const run = async (op: 'grant' | 'install') => {
     setBusy(op)
@@ -327,7 +362,7 @@ function ComputerUseSection() {
         await installComputerUse()
       }
     } catch (reason: unknown) {
-      setError(reason instanceof Error ? reason.message : String(reason))
+      setError(reasonText(reason))
     } finally {
       setBusy(null)
     }
@@ -341,8 +376,8 @@ function ComputerUseSection() {
     return (
       <div className="grid gap-1.5">
         <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuTitle}</div>
-        <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error ?? c.toolhostCuUnknown}</div>
-        <Button onClick={() => void checkComputerUse().catch(() => undefined)} size="sm" variant="outline">
+        <ErrorBanner>{error ?? c.toolhostCuUnknown}</ErrorBanner>
+        <Button onClick={recheck} size="sm" variant="outline">
           {c.toolhostCuRetry}
         </Button>
       </div>
@@ -370,7 +405,7 @@ function ComputerUseSection() {
         <>
           <ComputerUseGrants busy={busy} gates={gates} grantLines={grantLines} onRun={run} />
           <div>
-            <Button disabled={busy !== null} onClick={() => void checkComputerUse().catch(() => undefined)} size="sm" variant="outline">
+            <Button disabled={busy !== null} onClick={recheck} size="sm" variant="outline">
               {c.toolhostCuRecheck}
             </Button>
           </div>
@@ -380,7 +415,7 @@ function ComputerUseSection() {
         <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-warning)">{c.toolhostCuWayland}</div>
       )}
       {report.ready === true && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuReady}</div>}
-      {error && <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-error)">{error}</div>}
+      {error && <ErrorBanner>{error}</ErrorBanner>}
     </div>
   )
 }
@@ -477,9 +512,7 @@ function ComputerUseGrants({
             <div className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{c.toolhostCuGrantRunning}</div>
           )}
           {grantLines.length > 0 && (
-            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-              {grantLines.join('\n')}
-            </pre>
+            <LogView className="max-h-32">{grantLines.join('\n')}</LogView>
           )}
           <Button disabled={busy !== null} onClick={() => void onRun('grant')} size="sm" variant="outline">
             {busy === 'grant' ? c.toolhostCuGrantRunning : c.toolhostCuGrantButton}

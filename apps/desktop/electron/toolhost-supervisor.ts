@@ -3,18 +3,21 @@
  *
  * Owns the machine's one ToolHost child (`python -m toolhost`). The app is the
  * lifecycle owner (what launchd/services were in the fork's earlier shape):
- * single instance, restart with bounded backoff on unexpected exit, graceful
- * stop with SIGKILL escalation. The child dials the gateway itself over WS —
- * Electron never touches the socket, and there is no child IPC yet, so the
- * supervisor's own liveness ('starting' → 'running' after the child stays up
- * 2s) is all the renderer gets.
+ * single instance, restart with bounded backoff on unexpected exit, and the
+ * backend's stop convention (backend-child.ts: POSIX group SIGTERM, Windows
+ * tree-kill, SIGKILL escalation) so the agent's shells and browsers the child
+ * spawned die with it. The child dials the gateway itself over WS — Electron
+ * never touches the socket, and there is no child IPC yet, so the supervisor's
+ * own liveness ('starting' → 'running' after the child stays up 2s) is all the
+ * renderer gets.
  *
- * Dependency-free (no electron import): main.ts injects spawn, the runtime
- * resolver, env (process.env plus the LOCALRUN_* values), and the log sink.
+ * Dependency-free (no electron import): main injects spawn, the runtime
+ * resolver, the child env, the tree-kill and the log sink.
  */
 
 import { type ChildProcess, type SpawnOptions } from 'node:child_process'
 
+import { stopBackendChild, type StopBackendChildDeps, waitForBackendExit } from './backend-child'
 import type { ToolhostRuntime } from './toolhost-runtime'
 import { hiddenWindowsChildOptions } from './windows-child-options'
 
@@ -33,18 +36,18 @@ export interface ToolhostSupervisorDeps {
   resolveRuntime: () => Promise<ToolhostRuntime | null>
   spawn: (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess
   log: (message: string) => void
-  /** process.env; they ride to the child verbatim. */
+  /** The child's base env (main's backend env contract); rides verbatim. */
   env: NodeJS.ProcessEnv
-  /** LOCALRUN_* bridge values, evaluated per spawn and merged over `env`. The
-   *  token stays scoped to the ToolHost child instead of being published onto
-   *  process.env, where every other child of the app (interactive shells the
-   *  agent drives, helper spawns) would inherit it. Async-capable: a remote
-   *  OAuth connection mints a single-use WS ticket per spawn, so the URL must
-   *  be resolvable right at spawn time. */
-  toolhostEnv?: () => Record<string, string> | Promise<Record<string, string>>
+  /** LOCALRUN_* bridge values, evaluated per spawn and merged over `env`, so a
+   *  remote OAuth connection can mint a single-use WS ticket right at spawn.
+   *  null means there is nowhere to dial: the supervisor settles at
+   *  'unconfigured' instead of respawning a child that can only exit. */
+  toolhostEnv?: () => Promise<Record<string, string> | null> | Record<string, string> | null
+  /** Windows tree-kill (main's `taskkill /T /F`). */
+  forceKillProcessTree: (pid: number) => void
   platform?: NodeJS.Platform
   /** POSIX group signal (real: process.kill(-pgid)); injectable for tests. */
-  killGroup?: (pgid: number, signal: NodeJS.Signals) => void
+  killGroup?: (pgid: number, signal: string) => void
   /** Injectable clock for tests. */
   now?: () => number
   setTimer?: (callback: () => void, ms: number) => NodeJS.Timeout
@@ -56,6 +59,8 @@ export interface ToolhostSupervisor {
   setEnabled: (on: boolean) => Promise<ToolhostStatus>
   start: () => Promise<void>
   stop: () => Promise<void>
+  /** Stop and respawn when enabled, so a fresh env reaches the child. */
+  restart: () => Promise<void>
   getStatus: () => ToolhostStatus
   /** Subscribes to state changes (the IPC layer broadcasts); returns unsubscribe. */
   onStatusChanged: (listener: (status: ToolhostStatus) => void) => () => void
@@ -69,11 +74,20 @@ const ALIVE_RESET_MS = 60_000
 const RUNNING_AFTER_MS = 2_000
 const KILL_ESCALATION_MS = 5_000
 
+/** A WS ticket is single-use but live until consumed: keep it out of the log. */
+const redactTicket = (line: string): string => line.replace(/([?&]ticket=)[^&\s]+/g, '$1<redacted>')
+
 export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): ToolhostSupervisor {
   const platform = deps.platform ?? process.platform
   const now = deps.now ?? Date.now
   const setTimer = deps.setTimer ?? ((callback: () => void, ms: number): NodeJS.Timeout => setTimeout(callback, ms))
   const clearTimer = deps.clearTimer ?? ((timer: NodeJS.Timeout): void => clearTimeout(timer))
+
+  const killDeps: StopBackendChildDeps = {
+    forceKillProcessTree: deps.forceKillProcessTree,
+    isWindows: platform === 'win32',
+    ...(deps.killGroup ? { killGroup: deps.killGroup } : {})
+  }
 
   let enabled = false
   let child: ChildProcess | null = null
@@ -84,9 +98,12 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
   let nextRetryAt: number | null = null
   let retryTimer: NodeJS.Timeout | null = null
   let runningTimer: NodeJS.Timeout | null = null
-  let killTimer: NodeJS.Timeout | null = null
   let stopPromise: Promise<void> | null = null
   let startPromise: Promise<void> | null = null
+  /** Bumped by every stop(): an in-flight start from an older generation must
+   *  not spawn after its awaits (disable/quit landed meanwhile). */
+  let generation = 0
+  let startGeneration = -1
   let stopping = false
 
   function state(): ToolhostState {
@@ -140,6 +157,13 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     nextRetryAt = null
   }
 
+  const clearRunning = (): void => {
+    if (runningTimer) {
+      clearTimer(runningTimer)
+      runningTimer = null
+    }
+  }
+
   const streamLogs = (stream: NodeJS.ReadableStream | null): void => {
     if (!stream) {
       return
@@ -149,7 +173,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     stream.on('data', (chunk: string) => {
       for (const line of String(chunk).split('\n')) {
         if (line.trim()) {
-          deps.log(`[toolhost] ${line}`)
+          deps.log(`[toolhost] ${redactTicket(line)}`)
         }
       }
     })
@@ -174,16 +198,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
 
     child = null
     stopPromise = null
-
-    if (runningTimer) {
-      clearTimer(runningTimer)
-      runningTimer = null
-    }
-
-    if (killTimer) {
-      clearTimer(killTimer)
-      killTimer = null
-    }
+    clearRunning()
 
     if (!enabled || stopping) {
       publish()
@@ -203,27 +218,85 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
   }
 
   async function start(): Promise<void> {
-    if (child || retryTimer) {
+    if (startPromise) {
+      if (startGeneration === generation) {
+        return startPromise
+      }
+
+      // A stale attempt (a stop landed during its awaits) aborts on its own;
+      // let it settle, then start fresh.
+      await startPromise
+
+      return start()
+    }
+
+    if (!enabled || child || retryTimer) {
       return
     }
 
-    if (startPromise) {
-      return startPromise
-    }
+    const gen = generation
 
-    startPromise = doStart().finally(() => {
+    startGeneration = gen
+    startPromise = doStart(gen).finally(() => {
       startPromise = null
     })
 
     return startPromise
   }
 
-  async function doStart(): Promise<void> {
+  const superseded = (gen: number): boolean => gen !== generation || !enabled || child !== null || retryTimer !== null
+
+  function spawnChild(runtime: ToolhostRuntime, extra: Record<string, string>): void {
+    attempts++
+    lastError = null
+    stopping = false
+
+    // The runtime's PYTHONPATH wins over an ambient one.
+    const next = deps.spawn(
+      runtime.command,
+      runtime.args,
+      hiddenWindowsChildOptions(
+        {
+          detached: platform !== 'win32',
+          env: { ...deps.env, ...extra, ...runtime.env },
+          stdio: ['ignore', 'pipe', 'pipe']
+        },
+        platform === 'win32'
+      ) as SpawnOptions
+    )
+
+    child = next
+    startedAt = now()
+    next.on('error', (error: Error) => {
+      // ENOENT (python vanished after resolve) is terminal until re-enable;
+      // any other spawn error restarts like an unexpected exit.
+      if (child === next) {
+        child = null
+        clearRunning()
+        lastError = error.message
+
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          scheduleBackoff()
+        }
+      }
+
+      deps.log(`[toolhost] spawn failed: ${error.message}`)
+      publish()
+    })
+    next.on('exit', onExit)
+    streamLogs(next.stdout ?? null)
+    streamLogs(next.stderr ?? null)
+    runningTimer = setTimer(() => {
+      runningTimer = null
+      publish()
+    }, RUNNING_AFTER_MS)
+    deps.log(`[toolhost] spawning via ${runtime.label} (attempt ${attempts})`)
+  }
+
+  async function doStart(gen: number): Promise<void> {
     const runtime = await deps.resolveRuntime()
 
-    // Re-check after the await: a concurrent start may have spawned already,
-    // and a disable during the resolve must not resurrect the child.
-    if (!enabled || child || retryTimer) {
+    if (superseded(gen)) {
       return
     }
 
@@ -236,58 +309,21 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
       return
     }
 
-    attempts++
-    lastError = null
-    stopping = false
-
     try {
-      const next = deps.spawn(
-        runtime.command,
-        runtime.args,
-        // LOCALRUN_* values ride through toolhostEnv (scoped to this child, read
-        // fresh so a Settings-panel save applies on the next retry); the
-        // runtime's PYTHONPATH wins over an ambient one.
-        hiddenWindowsChildOptions(
-          {
-            detached: platform !== 'win32',
-            env: { ...deps.env, ...(await (deps.toolhostEnv?.() ?? {})), ...runtime.env },
-            stdio: ['ignore', 'pipe', 'pipe']
-          },
-          platform === 'win32'
-        ) as SpawnOptions
-      )
+      // Fresh per spawn, so a Settings save or a connection switch lands on the
+      // next attempt. Re-checked after: the ticket mint and token refresh are
+      // network awaits, and a disable or quit landing meanwhile wins.
+      const extra = deps.toolhostEnv ? await deps.toolhostEnv() : {}
 
-      child = next
-      startedAt = now()
-      next.on('error', (error: Error) => {
-        // ENOENT (python vanished after resolve) is terminal until re-enable;
-        // any other spawn error restarts like an unexpected exit.
-        if (child === next) {
-          child = null
+      if (superseded(gen)) {
+        return
+      }
 
-          if (runningTimer) {
-            clearTimer(runningTimer)
-            runningTimer = null
-          }
-
-          lastError = error.message
-
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            scheduleBackoff()
-          }
-        }
-
-        deps.log(`[toolhost] spawn failed: ${error.message}`)
-        publish()
-      })
-      next.on('exit', onExit)
-      streamLogs(next.stdout ?? null)
-      streamLogs(next.stderr ?? null)
-      runningTimer = setTimer(() => {
-        runningTimer = null
-        publish()
-      }, RUNNING_AFTER_MS)
-      deps.log(`[toolhost] spawning via ${runtime.label} (attempt ${attempts})`)
+      if (extra === null) {
+        lastError = 'no gateway URL to dial: set one in Settings or connect to a gateway'
+      } else {
+        spawnChild(runtime, extra)
+      }
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error)
       deps.log(`[toolhost] spawn threw: ${lastError}`)
@@ -296,29 +332,8 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     publish()
   }
 
-  function signalChild(target: ChildProcess, signal: NodeJS.Signals): void {
-    const killGroup = deps.killGroup ?? ((pgid: number, sig: NodeJS.Signals): boolean => process.kill(pgid, sig))
-
-    try {
-      // POSIX: the child is its own group leader (detached), so the negative
-      // pid reaches the python's own children too (backend-child.ts pattern).
-      if (platform !== 'win32' && Number.isInteger(target.pid)) {
-        killGroup(-(target.pid as number), signal)
-
-        return
-      }
-    } catch {
-      // Group gone or not ours: fall through to the direct child.
-    }
-
-    try {
-      target.kill(signal)
-    } catch {
-      // Already gone.
-    }
-  }
-
   function stop(): Promise<void> {
+    generation++
     clearRetry()
 
     if (!child) {
@@ -334,20 +349,10 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
 
     stopping = true
     const target = child
-    const { promise: exited, resolve } = Promise.withResolvers<void>()
 
-    target.once('exit', () => resolve())
-    killTimer = setTimer(() => {
-      killTimer = null
-      signalChild(target, 'SIGKILL')
-    }, KILL_ESCALATION_MS)
-    signalChild(target, 'SIGTERM')
-
-    stopPromise = exited.then(() => {
-      if (killTimer) {
-        clearTimer(killTimer)
-        killTimer = null
-      }
+    stopBackendChild(target, killDeps)
+    stopPromise = waitForBackendExit(target, killDeps, KILL_ESCALATION_MS).catch((error: unknown) => {
+      deps.log(`[toolhost] ${error instanceof Error ? error.message : String(error)}`)
     })
 
     publish()
@@ -355,8 +360,19 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
     return stopPromise
   }
 
+  async function restart(): Promise<void> {
+    if (!enabled) {
+      return
+    }
+
+    await stop()
+    await start()
+  }
+
   async function setEnabled(on: boolean): Promise<ToolhostStatus> {
-    if (on === enabled && (on ? child !== null || retryTimer !== null : child === null)) {
+    const live = child !== null || retryTimer !== null || (startPromise !== null && startGeneration === generation)
+
+    if (on === enabled && (on ? live : child === null)) {
       return status()
     }
 
@@ -384,6 +400,7 @@ export function createToolhostSupervisor(deps: ToolhostSupervisorDeps): Toolhost
 
       return () => listeners.delete(listener)
     },
+    restart,
     setEnabled,
     start,
     stop

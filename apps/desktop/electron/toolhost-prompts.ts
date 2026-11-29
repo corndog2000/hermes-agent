@@ -29,6 +29,8 @@ export interface ToolhostPrompt {
   label?: string
   message?: string
   description?: string
+  /** consent: the redacted command or action awaiting approval. */
+  command?: string
   timeout_secs?: number
 }
 
@@ -44,13 +46,14 @@ function isPrompt(row: unknown): row is ToolhostPrompt {
   return typeof value.prompt_id === 'string' && typeof value.kind === 'string' && value.kind in KINDS
 }
 
-/** The gateway rows this machine raised, as valid prompts. An unknown device id
- *  (fresh install racing its first hello) shows everything rather than hide a
- *  prompt no other window can answer. */
+/** The gateway rows this machine raised, as valid prompts. With no device id
+ *  yet (the toolhost has never said hello) nothing here is this machine's: the
+ *  shared bearer sees every device's prompts, and answering another laptop's
+ *  vault or consent question from this window would be wrong. */
 export function filterOwnPrompts(rows: unknown, deviceId: string | null): ToolhostPrompt[] {
-  if (!Array.isArray(rows)) {
+  if (!Array.isArray(rows) || deviceId === null) {
     return []
   }
 
-  return rows.filter(row => isPrompt(row) && (deviceId === null || row.device_id === deviceId))
+  return rows.filter(row => isPrompt(row) && row.device_id === deviceId)
 }

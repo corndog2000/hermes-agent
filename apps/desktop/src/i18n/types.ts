@@ -996,7 +996,12 @@ export interface Translations extends NoticeTranslations {
       toolhostWsUrlLabel: string
       toolhostTokenLabel: string
       toolhostTokenPlaceholder: string
-      toolhostStateRunning: (pid: number) => string
+      toolhostTokenSet: string
+      toolhostTokenUnset: string
+      toolhostTokenReplacePlaceholder: string
+      toolhostTokenClear: string
+      /** pid is null while the supervisor has not reported it yet. */
+      toolhostStateRunning: (pid: null | number) => string
       toolhostStateStarting: string
       toolhostStateBackoff: (attempts: number, lastError: string) => string
       toolhostStateStopped: string
@@ -1074,6 +1079,7 @@ export interface Translations extends NoticeTranslations {
       saveAndFill: string
       unlock: string
       submitCode: string
+      answerFailed: string
     }
     hudModifier: {
       title: string
@@ -3736,7 +3742,9 @@ export interface Translations extends NoticeTranslations {
       togglePlanUsage: string
       planUsageTitle: (used: string, resetsIn: string) => string
       toolhost: {
+        attempt: (attempts: number) => string
         backoff: string
+        pid: (pid: number) => string
         running: string
         starting: string
         stopped: string
