@@ -228,6 +228,15 @@
       ]
     },
     {
+      "source": "user-guide/features/plugins.md § Plugin code inside the gateway: which device the turn targets and which principal a caller is",
+      "entries": [
+        "hermes_cli.plugin_session:TurnDevice",
+        "hermes_cli.plugin_session:turn_device",
+        "hermes_cli.plugin_session:principal_of",
+        "hermes_cli.plugin_session:request_principal"
+      ]
+    },
+    {
       "source": "user-guide/features/plugins.md § Plugin code inside the gateway: how the session was created, delegated children and forks",
       "entries": [
         "hermes_cli.plugin_session:session_source",

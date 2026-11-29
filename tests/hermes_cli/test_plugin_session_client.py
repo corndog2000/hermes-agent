@@ -556,3 +556,62 @@ def test_the_ctx_session_accessors_answer_what_the_functions_answer(tmp_path, mo
             assert manager.invoke_hook('post_llm_call') == [facts()] == [['gui', True, True, '']]
         monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, '1')  # a child's subprocess, no child context
         assert manager.invoke_hook('post_llm_call') == [facts()] == [['', False, True, '']]
+
+
+def test_a_turn_without_a_device_label_has_no_device():
+    from gateway.session_surface import surface_turn_scope
+    from hermes_cli.plugin_session import turn_device
+    assert turn_device() is None
+    with surface_turn_scope({'client': {'name': 'hermes-desktop', 'kind': 'desktop'}}):
+        assert turn_device() is None
+    with surface_turn_scope({'surface': 'hud'}):
+        assert turn_device() is None
+
+
+def test_ctx_turn_device_answers_the_turn_s_device(tmp_path, monkeypatch):
+    from gateway.session_surface import surface_turn_scope
+    from hermes_cli.plugin_session import TurnDevice
+    from hermes_cli.plugins import PluginManager
+    from hermes_cli.plugins_context import PluginContext
+    from hermes_cli.plugins_manifest import PluginManifest
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    ctx = PluginContext(PluginManifest(name='probe'), PluginManager())
+    with surface_turn_scope({'client': {'name': 'hermes-desktop', 'device_id': 'dev'}, 'principal': 'p'}):
+        assert ctx.turn_device() == TurnDevice('dev', 'p')
+    assert ctx.turn_device() is None
+
+
+@pytest.fixture
+def gated(monkeypatch):
+    from hermes_cli import web_server
+    monkeypatch.setattr(web_server.app.state, 'auth_required', True, raising=False)
+
+
+def test_a_signed_in_identity_maps_to_its_provider_issuer_and_user(gated):
+    from hermes_cli.plugin_session import principal_of
+    assert principal_of({'user_id': 'u1', 'provider': 'nous', 'issuer': 'https://portal'}) == 'nous:https://portal:u1'
+    assert principal_of({'user_id': 'u1', 'provider': 'basic'}) == 'basic::u1'
+    # The machine's own OS user (a native grant) is the loopback principal; nobody is no principal.
+    assert principal_of({'user_id': 'uid:1000', 'provider': 'local'}) == 'loopback'
+    assert principal_of(None) is None
+    assert principal_of({'provider': 'nous'}) is None
+
+
+def test_a_dashboard_without_sign_in_makes_every_caller_the_loopback_principal(monkeypatch):
+    from hermes_cli import web_server
+    from hermes_cli.plugin_session import principal_of
+    monkeypatch.setattr(web_server.app.state, 'auth_required', False, raising=False)
+    monkeypatch.setattr(web_server.app.state, 'bound_host', '127.0.0.1', raising=False)
+    assert principal_of(None) == 'loopback'
+    assert principal_of({'user_id': 'legacy-token-owner', 'provider': 'session-token'}) == 'loopback'
+
+
+def test_request_principal_reads_the_admitted_request_s_credential(gated):
+    from hermes_cli.dashboard_auth.base import Session
+    from hermes_cli.plugin_session import request_principal
+    session = Session(user_id='u1', email='', display_name='', org_id='', provider='nous', expires_at=0,
+                      access_token='', refresh_token='', issuer='https://portal')
+    assert request_principal(SimpleNamespace(state=SimpleNamespace(session=session))) == 'nous:https://portal:u1'
+    native = SimpleNamespace(state=SimpleNamespace(native_http_principal={'subject': 'uid:1000'}))
+    assert request_principal(native) == 'loopback'
+    assert request_principal(SimpleNamespace(state=SimpleNamespace())) is None

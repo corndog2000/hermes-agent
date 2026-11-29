@@ -6,13 +6,16 @@ row and reaches the model as a note on the user message (api_content sidecar), s
 persisted user row stays the words the user typed and the frozen system prefix is untouched.
 
 ``client`` is the label the submitting connection announced (``client.capabilities``), stamped by
-the owner, never sent on ``prompt.submit``. It is attribution only: no note, route or permission
-reads it, so a client-only commit reaches the model exactly as no surface does.
+the owner, never sent on ``prompt.submit``. No note or permission reads it, so a client-only commit
+reaches the model exactly as no surface does. When the label names a ``device_id``, the owner also
+stamps ``principal``: :func:`gateway.session_client.principal_of` of the connection's server-verified
+upgrade identity, never a client field. The pair is a routing hint (``turn_device``): a plugin runs the
+turn's tools on that device only when the device was registered by that same principal.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from gateway.session_client import client_problem, normalized_client
+from gateway.session_client import client_problem, normalized_client, principal_of, principal_problem
 from persistence.core.errors import AuthorityRefusal
 
 SURFACES = frozenset({'hud', 'voice-live'})
@@ -26,12 +29,35 @@ def submit_surface_fields(params):
     return {key: params[key] for key in _SUBMIT_FIELDS if key in params}
 
 
+def owner_stamp(client, auth_identity):
+    """The owner-stamped admission fields for a connection's valid announced *client* label (``{}``
+    when it announced none): ``client``, plus ``principal`` when the label names a device and the
+    connection's server-verified *auth_identity* names a principal."""
+    if client is None:
+        return {}
+    stamp = {'client': client}
+    if 'device_id' in client and (principal := principal_of(auth_identity)) is not None:
+        stamp['principal'] = principal
+    return stamp
+
+
+def transport_surface(transport):
+    """The committed ``surface_v1`` a turn submitted on *transport* without a session authority (the
+    direct ``prompt.submit`` path) runs under: :func:`owner_stamp` of its announced label, ``None`` when
+    it announced none."""
+    client = getattr(transport, 'client_identity', None)
+    if client is None or client_problem(client) is not None:
+        return None
+    return owner_stamp(client, getattr(transport, 'auth_identity', None))
+
+
 def admit_surface(params):
     """Wire ``surface`` / ``voice_context`` / ``interrupted`` / ``voice_turn`` and the owner-stamped
-    ``client`` -> committed ``surface_v1`` (``{}`` when absent). ``voice_turn`` marks a spoken voice-mode
-    turn: it runs on ``auxiliary.voice_chat``."""
+    ``client`` / ``principal`` -> committed ``surface_v1`` (``{}`` when absent). ``voice_turn`` marks a
+    spoken voice-mode turn: it runs on ``auxiliary.voice_chat``. ``principal`` only accompanies a client
+    label that names a device."""
     surface, context, interrupted, voice_turn = (params.get(key) for key in _SUBMIT_FIELDS)
-    client = params.get('client')
+    client, principal = params.get('client'), params.get('principal')
     if surface is not None and surface not in SURFACES:
         raise AuthorityRefusal('invalid_params')
     # The spoken transcript only makes sense for a live-voice delegation; anywhere else it is
@@ -41,6 +67,8 @@ def admit_surface(params):
     if any(flag is not None and type(flag) is not bool for flag in (interrupted, voice_turn)):
         raise AuthorityRefusal('invalid_params')
     if client is not None and client_problem(client) is not None:
+        raise AuthorityRefusal('invalid_params')
+    if principal is not None and (principal_problem(principal) is not None or 'device_id' not in (client or {})):
         raise AuthorityRefusal('invalid_params')
     committed = {}
     if surface:
@@ -53,13 +81,15 @@ def admit_surface(params):
         committed['voice_turn'] = True
     if client is not None:
         committed['client'] = normalized_client(client)
+    if principal is not None:
+        committed['principal'] = principal
     return {'surface_v1': committed} if committed else {}
 
 
 def restore_surface(committed):
     """A committed ``surface_v1`` arriving across a process boundary (managed worker), re-checked by
     the admission validator: only an object admission itself could have committed is accepted."""
-    if (not isinstance(committed, dict) or not committed or set(committed) - {*_SUBMIT_FIELDS, 'client'}
+    if (not isinstance(committed, dict) or not committed or set(committed) - {*_SUBMIT_FIELDS, 'client', 'principal'}
             or admit_surface(committed).get('surface_v1', {}) != committed):
         raise AuthorityRefusal('invalid_params')
     return committed
@@ -109,6 +139,14 @@ def surface_turn_client():
     """A copy of the client label the executing admission was stamped with, or ``None``."""
     client = (_surface_turn.get() or {}).get('client')
     return dict(client) if client is not None else None
+
+
+def surface_turn_device():
+    """``(device_id, principal)`` the executing admission's label names (``principal`` ``None`` when none
+    was stamped), or ``None`` when its label names no device."""
+    committed = _surface_turn.get() or {}
+    device_id = (committed.get('client') or {}).get('device_id')
+    return (device_id, committed.get('principal')) if device_id is not None else None
 
 
 def surface_turn_note(agent):

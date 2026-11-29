@@ -183,6 +183,10 @@ with a name allows that one name only.
 | `hermes_cli.plugin_session` | `turn_client` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `turn_origin` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
 | `hermes_cli.plugin_session` | `session_viewers` | user-guide/features/plugins.md § Plugin code inside the gateway: which client sent the turn and who is attached |
+| `hermes_cli.plugin_session` | `TurnDevice` | user-guide/features/plugins.md § Plugin code inside the gateway: which device the turn targets and which principal a caller is |
+| `hermes_cli.plugin_session` | `turn_device` | user-guide/features/plugins.md § Plugin code inside the gateway: which device the turn targets and which principal a caller is |
+| `hermes_cli.plugin_session` | `principal_of` | user-guide/features/plugins.md § Plugin code inside the gateway: which device the turn targets and which principal a caller is |
+| `hermes_cli.plugin_session` | `request_principal` | user-guide/features/plugins.md § Plugin code inside the gateway: which device the turn targets and which principal a caller is |
 | `hermes_cli.plugin_session` | `session_source` | user-guide/features/plugins.md § Plugin code inside the gateway: how the session was created, delegated children and forks |
 | `hermes_cli.plugin_session` | `in_delegated_child` | user-guide/features/plugins.md § Plugin code inside the gateway: how the session was created, delegated children and forks |
 | `hermes_cli.plugin_session` | `fork_origin` | user-guide/features/plugins.md § Plugin code inside the gateway: how the session was created, delegated children and forks |

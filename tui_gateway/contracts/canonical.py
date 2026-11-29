@@ -180,11 +180,12 @@ class SessionInventoryFields(Result):
 
 class CanonicalClientLabel(Result):
     """The client a session's creator declared itself as (``session.create`` ``client``); ``kind`` only
-    when it named one this owner knows."""
+    when it named one this owner knows, ``device_id`` only when it named one."""
 
     name: str
     version: str | None = None
     kind: str | None = None
+    device_id: str | None = None
 
 
 class CanonicalSessionInfo(SessionInventoryFields, OpenModel):

@@ -58,13 +58,20 @@ async def test_a_hello_is_kept_on_the_connection_without_an_unknown_kind(tmp_pat
         assert peer.client_identity == {'name': 'hermes-desktop', 'version': '2.1.0'}
         await _request(connection, peer, 2, {'client': {'name': 'hermes-desktop', 'kind': 'desktop'}})
         assert peer.client_identity == {'name': 'hermes-desktop', 'kind': 'desktop'}
+        # A device appears and is withdrawn by re-sending the label.
+        await _request(connection, peer, 3, {'client': {'name': 'hermes-desktop', 'device_id': 'Laptop_1.a-b'}})
+        assert peer.client_identity == {'name': 'hermes-desktop', 'device_id': 'Laptop_1.a-b'}
+        await _request(connection, peer, 4, {'client': {'name': 'hermes-desktop'}})
+        assert peer.client_identity == {'name': 'hermes-desktop'}
     finally:
         await connection.close()
         await conn.connection.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('bad', [{'name': 'Hermes'}, {'name': 'x', 'kind': 7}, {'name': 'x', 'version': 'v 1'}, None])
+@pytest.mark.parametrize('bad', [{'name': 'Hermes'}, {'name': 'x', 'kind': 7}, {'name': 'x', 'version': 'v 1'}, None,
+                                 {'name': 'x', 'device_id': ''}, {'name': 'x', 'device_id': 'a/b'},
+                                 {'name': 'x', 'device_id': 'd' * 129}, {'name': 'x', 'device_id': 7}])
 async def test_a_malformed_hello_is_refused_and_the_earlier_one_kept(tmp_path, monkeypatch, bad):
     conn, connection, peer = await _hello_connection(tmp_path, monkeypatch)
     try:

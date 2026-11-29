@@ -76,10 +76,15 @@ stay quiet while the user is at a computer. Like the name, it is attribution onl
 nothing.
 
 Each turn a connection submits is stamped with its label (`surface_v1.client` on the admission,
-never a `prompt.submit` field; a retry from another or no label is the same request). Plugins read
-the turn's label with `hermes_cli.plugin_session.turn_client()`, the Hermes producer of a turn no
-connection submitted (a process notification or a delegation result) with `turn_origin()`, and the
-attached connections with their idle data with `session_viewers()`.
+never a `prompt.submit` field; a retry from another or no label is the same request). A label may
+name the client's machine (`device_id`, `[A-Za-z0-9._-]{1,128}`); the owner then also stamps
+`surface_v1.principal`, derived from the connection's server-verified upgrade credential and never
+from the client, and so does a backend without a session authority for its direct turns. A client
+re-sends `client.capabilities {client}` to change or withdraw its device. Plugins read
+the turn's label with `hermes_cli.plugin_session.turn_client()`, its device and principal with
+`turn_device()` (a routing hint, honoured only for the principal that registered the device), the
+Hermes producer of a turn no connection submitted (a process notification or a delegation result)
+with `turn_origin()`, and the attached connections with their idle data with `session_viewers()`.
 
 Attach another authenticated viewer with `session.resume({session_id})`, and submit
 through `prompt.submit({session_id, submission_id, text})`. The accepted receipt is durable

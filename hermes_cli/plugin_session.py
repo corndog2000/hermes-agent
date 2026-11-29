@@ -7,6 +7,7 @@ and recorded working directory instead.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 
 def _active_policy():
@@ -43,17 +44,65 @@ def session_client() -> dict | None:
 
 def turn_client() -> dict | None:
     """The client that submitted the turn running in this context, as its connection announced
-    itself (``client.capabilities``): a copy of ``{"name": ..., "version": ..., "kind": ...}``
-    (``version`` / ``kind`` only when sent; a kind this Hermes does not know is left out). ``None``
-    outside a turn, in a delegated child (it runs in its parent turn's context, not under an admission
-    of its own), for a client that announced nothing, and for a messaging, cron or other automation
-    turn. Answers only inside the gateway process: under ``plugins.isolation: host`` it is always
-    ``None`` in the plugin's own process, where ``ctx.turn_client()`` asks the gateway instead. A label
-    the client chose, not an authentication: never grant anything on it."""
+    itself (``client.capabilities``): a copy of ``{"name": ..., "version": ..., "kind": ...,
+    "device_id": ...}`` (``version`` / ``kind`` / ``device_id`` only when sent; a kind this Hermes does
+    not know is left out). ``None`` outside a turn, in a delegated child (it runs in its parent turn's
+    context, not under an admission of its own), for a client that announced nothing, and for a
+    messaging, cron or other automation turn. Answers only inside the gateway process: under
+    ``plugins.isolation: host`` it is always ``None`` in the plugin's own process, where
+    ``ctx.turn_client()`` asks the gateway instead. A label the client chose, not an authentication:
+    never grant anything on it; route on :func:`turn_device` instead."""
     if _in_delegated_child():
         return None
     from gateway.session_surface import surface_turn_client
     return surface_turn_client()
+
+
+@dataclass(frozen=True)
+class TurnDevice:
+    """The device a turn's client label names (``device_id``) and the principal the gateway stamped
+    on that turn from the submitting connection's server-verified credential (``None`` when that
+    credential named nobody)."""
+    device_id: str
+    principal: str | None
+
+
+def turn_device() -> TurnDevice | None:
+    """The device the turn running in this context targets, or ``None`` when its client label names
+    no device (no label, a messaging, cron or other automation turn, outside a turn). ``device_id`` is
+    self-declared: run anything on that device only when ``principal`` equals the principal that
+    registered it (``principal_of`` / ``request_principal`` at registration). A delegated child answers
+    its parent turn's device: its tool calls belong to the turn that delegated them. Answers only
+    inside the gateway process; use ``ctx.turn_device()`` from a hosted plugin."""
+    from gateway.session_surface import surface_turn_device
+    found = surface_turn_device()
+    return TurnDevice(*found) if found is not None else None
+
+
+def principal_of(identity: dict | None) -> str | None:
+    """The stable principal a server-verified auth identity names (``{"user_id", "provider",
+    "issuer"?}``, as a plugin WebSocket's ``ws._hermes_auth_identity`` after ``_ws_auth_ok``):
+    ``"<provider>:<issuer or ''>:<user_id>"``. ``"loopback"`` on a dashboard that runs without sign-in
+    (every admitted caller there is the machine's own user) and for a native grant (provider
+    ``local``); ``None`` when the identity names nobody on a gated dashboard. Call it only for a caller
+    the dashboard's auth already admitted."""
+    from gateway.session_client import principal_of as identity_principal
+    return identity_principal(identity)
+
+
+def request_principal(request) -> str | None:
+    """:func:`principal_of` for an HTTP request the dashboard auth admitted (check
+    ``admitted_for_sensitive_route`` first): its native grant, else its verified sign-in session,
+    else no identity (``"loopback"`` without sign-in, ``None`` on a gated dashboard, including a
+    hosted plugin's request, which carries no identity)."""
+    state = request.state
+    if getattr(state, "native_http_principal", None):
+        return principal_of({"user_id": state.native_http_principal.get("subject"), "provider": "local"})
+    session = getattr(state, "session", None)
+    if session is not None:
+        return principal_of({"user_id": session.user_id, "provider": session.provider,
+                             "issuer": getattr(session, "issuer", "")})
+    return principal_of(None)
 
 
 def turn_origin() -> str | None:

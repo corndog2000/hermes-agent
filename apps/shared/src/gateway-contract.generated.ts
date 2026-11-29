@@ -2052,11 +2052,12 @@ export interface ClientCapabilitiesParams {
   desktop_local?: boolean
   client?: CanonicalClientIdentity | null
 }
-/** A client naming itself: ``name`` matches ``[a-z0-9][a-z0-9._-]{0,63}``, ``version`` is 1-64 printable ASCII without spaces, ``kind`` is 1-32 characters (``desktop``, ``webapp``, ``tui`` and ``mobile`` are known; another is kept off the label, not refused). Attribution only: on ``session.create`` (owners advertising ``session-client-v1``) and in the per-connection hello (``client.capabilities`` ``client``). */
+/** A client naming itself: ``name`` matches ``[a-z0-9][a-z0-9._-]{0,63}``, ``version`` is 1-64 printable ASCII without spaces, ``kind`` is 1-32 characters (``desktop``, ``webapp``, ``tui`` and ``mobile`` are known; another is kept off the label, not refused), ``device_id`` matches ``[A-Za-z0-9._-]{1,128}``. Attribution only: on ``session.create`` (owners advertising ``session-client-v1``) and in the per-connection hello (``client.capabilities`` ``client``). ``device_id`` names the client's machine for a plugin that runs a turn's tools there: a routing hint honoured only when the turn's server-stamped principal registered that device; resend the hello without it to withdraw it. */
 export interface CanonicalClientIdentity {
   name: string
   version?: string | null
   kind?: string | null
+  device_id?: string | null
 }
 export interface ClientCapabilitiesResult {
   server_requests: string[]
@@ -4967,11 +4968,12 @@ export interface CanonicalSessionInfo {
   config_warning?: string | null
   [key: string]: unknown
 }
-/** The client a session's creator declared itself as (``session.create`` ``client``); ``kind`` only when it named one this owner knows. */
+/** The client a session's creator declared itself as (``session.create`` ``client``); ``kind`` only when it named one this owner knows, ``device_id`` only when it named one. */
 export interface CanonicalClientLabel {
   name: string
   version?: string | null
   kind?: string | null
+  device_id?: string | null
 }
 export interface SessionStatsParams {
   session_id: string
