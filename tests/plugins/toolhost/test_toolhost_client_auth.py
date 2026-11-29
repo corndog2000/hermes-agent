@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -29,9 +31,6 @@ def _status(code: int) -> InvalidStatus:
 @pytest.fixture()
 def toolhost(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
-    # ToolhostClient.__init__ builds a ToolDispatcher → disable_plugin_loading()
-    # sets HERMES_SAFE_MODE process-wide; keep it out of later test files.
-    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
         from toolhost import client as client_mod
@@ -68,7 +67,7 @@ def test_auth_refusal_raises_and_propagates(toolhost, tmp_path, monkeypatch, cod
     calls = _failing_connect(toolhost, monkeypatch, lambda n: _status(code))
     client = _client(toolhost, tmp_path)
 
-    with pytest.raises(toolhost.AuthRejected):
+    with pytest.raises(toolhost.HandshakeRefused):
         asyncio.run(client._run())
 
     assert calls == [client.config.ws_url]  # fatal: exactly one attempt
@@ -92,21 +91,66 @@ def test_other_handshake_failures_stay_retryable(toolhost, tmp_path, monkeypatch
     assert len(calls) == 2
 
 
-def test_main_maps_auth_rejection_to_exit_75(toolhost, tmp_path, monkeypatch, capsys):
+@pytest.fixture()
+def launch(toolhost, monkeypatch):
+    """``python -m toolhost`` env for main(); the WS transport pinned unless a test overrides it.
+    ``events`` records checkpoint recovery (stubbed: the registry is process-wide)."""
+    from tools.process_registry import process_registry
     from toolhost import __main__ as toolhost_main
 
-    monkeypatch.setenv("LOCALRUN_WS_URL", "wss://gw.example/api/plugins/local-run/ws")
-    # Pin the transport: under the default "auto" a refusal would also try the
-    # poll fallback, and this test is about the WS refusal exit itself.
+    monkeypatch.setenv("LOCALRUN_WS_URL", "wss://gw.example/api/plugins/local-run/ws?ticket=t-1")
+    monkeypatch.setenv("LOCALRUN_TOKEN", "plugin-secret")
+    monkeypatch.setenv("LOCALRUN_WS_HEADERS", '{"Authorization": "Bearer oauth-secret"}')
     monkeypatch.setenv("LOCALRUN_TRANSPORT", "ws")
-    # main() → disable_plugin_loading() sets HERMES_SAFE_MODE process-wide;
-    # pre-registering it here lets monkeypatch restore/remove it afterwards.
-    monkeypatch.setenv("HERMES_SAFE_MODE", "")
+    events: list = []
+    monkeypatch.setattr(process_registry, "recover_from_checkpoint", lambda: events.append("recover") or 0)
+    return types.SimpleNamespace(main=toolhost_main.main, events=events)
+
+
+def test_main_maps_auth_rejection_to_exit_75(toolhost, launch, monkeypatch, capsys):
     monkeypatch.setattr(
         toolhost.ToolhostClient, "run_forever",
-        lambda self: (_ for _ in ()).throw(toolhost.AuthRejected("HTTP 403")),
+        lambda self: (_ for _ in ()).throw(toolhost.HandshakeRefused("HTTP 403")),
     )
 
-    assert toolhost_main.main([]) == 75
+    assert launch.main([]) == 75
     assert toolhost.AUTH_EXIT_CODE == 75
     assert "HTTP 403" in capsys.readouterr().err
+
+
+def test_main_removes_credentials_before_tools_can_read_them(toolhost, launch, monkeypatch):
+    """Tool children inherit os.environ; the model must not be able to print the token."""
+    seen: dict = {}
+
+    def run_forever(self):
+        seen["config"] = (self.config.token, self.config.ws_headers, self.config.ws_url)
+        seen["env"] = {k: os.environ.get(k) for k in ("LOCALRUN_TOKEN", "LOCALRUN_WS_HEADERS", "LOCALRUN_WS_URL")}
+
+    monkeypatch.setattr(toolhost.ToolhostClient, "run_forever", run_forever)
+    assert launch.main([]) == 0
+    assert seen["config"][0] == "plugin-secret" and seen["config"][1] == {"Authorization": "Bearer oauth-secret"}
+    assert seen["env"] == {"LOCALRUN_TOKEN": None, "LOCALRUN_WS_HEADERS": None, "LOCALRUN_WS_URL": None}
+
+
+def test_main_recovers_checkpointed_processes_before_the_first_hello(toolhost, launch, monkeypatch):
+    monkeypatch.setattr(toolhost.ToolhostClient, "run_forever", lambda self: launch.events.append("serve"))
+
+    assert launch.main([]) == 0
+    assert launch.events == ["recover", "serve"]
+
+
+def test_main_restores_signal_handlers_and_honours_an_early_stop(toolhost, launch, monkeypatch):
+    before = signal.getsignal(signal.SIGINT)
+    served: list = []
+
+    def build_then_signal(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)  # SIGTERM while the client is being built
+
+    original_init = toolhost.ToolhostClient.__init__
+    monkeypatch.setattr(toolhost.ToolhostClient, "__init__", build_then_signal)
+    monkeypatch.setattr(toolhost.ToolhostClient, "run_forever", lambda self: served.append(1))
+
+    assert launch.main([]) == 0
+    assert served == []
+    assert signal.getsignal(signal.SIGINT) is before

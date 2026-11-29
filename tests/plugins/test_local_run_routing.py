@@ -51,11 +51,15 @@ def test_frame_codec_roundtrip_and_validation(plugin_modules):
     assert protocol.decode_frame(protocol.encode_frame(ok))["payload"] == "hi"
     bad = protocol.build_error("abc123", "boom")
     assert protocol.decode_frame(protocol.encode_frame(bad))["ok"] is False
+    shot = {"_multimodal": True, "content": [{"type": "image", "data": "iVBO"}], "text_summary": "shot"}
+    assert protocol.decode_frame(protocol.encode_frame(protocol.build_result("abc123", shot)))["payload"] == shot
 
     with pytest.raises(protocol.FrameError):
         protocol.encode_frame({"t": "nonsense"})
     with pytest.raises(protocol.FrameError):
         protocol.encode_frame({"t": "result", "id": "x"})          # ok without payload
+    with pytest.raises(protocol.FrameError):
+        protocol.encode_frame({"t": "result", "id": "x", "ok": True, "payload": {"no": "envelope"}})
     with pytest.raises(protocol.FrameError):
         protocol.encode_frame({"t": "call", "tool": "terminal"})   # call without id
     assert protocol.decode_frame("") is None
@@ -89,7 +93,10 @@ class FakeCtx:
         pass
 
     def on_unload(self, cb):
-        pass
+        self.unload = cb
+
+    def register_hook(self, name, callback):
+        self.hooks = {**getattr(self, "hooks", {}), name: callback}
 
     @property
     def state(self):
@@ -253,3 +260,115 @@ def test_claimed_offline_device_errors_never_gateway(gateway):
         assert gateway["calls"] == []  # the captured built-in was NOT invoked
     finally:
         host.claim("s1", None)
+
+
+@pytest.fixture()
+def device_loop():
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=lambda: (asyncio.set_event_loop(loop), loop.run_forever()), daemon=True).start()
+    yield loop
+    loop.call_soon_threadsafe(loop.stop)
+
+
+def test_claimed_offline_device_never_runs_on_another_device(gateway, device_loop):
+    """Last-used and default_device place only UNCLAIMED sessions: a session claimed to an
+    offline laptop must not silently run on whichever other device is online."""
+    ctx, host = gateway["ctx"], gateway["host"]
+    other = FakeSocket(lambda f: {"t": "result", "id": f["id"], "ok": True, "payload": "ran-on-other"})
+    host.attach("dev-other", other, device_loop, {"name": "other", "os": "Linux", "platform": "linux"})
+    host.note_used("dev-other")
+    ctx.settings["default_device"] = "dev-other"
+    host.claim("s-mine", "dev-mine")
+
+    raw = ctx.tools["terminal"]["handler"]({"command": "ls"}, session_id="s-mine")
+
+    assert "dev-mine" in json.loads(raw)["error"]
+    assert other.sent == [] and gateway["calls"] == []
+
+
+def test_multimodal_result_stays_an_envelope_on_device_and_gateway_paths(plugin_modules, monkeypatch, device_loop):
+    """computer_use screenshots reach the registry as the multimodal dict, never as text."""
+    import model_tools  # discovery first: it would overwrite the fake entries
+    import tools.registry as tool_registry
+
+    shot = {"_multimodal": True, "content": [{"type": "image", "data": "iVBO"}], "text_summary": "screen"}
+    monkeypatch.setitem(tool_registry.registry._tools, "computer_use",
+                        _entry("computer_use", "computer_use", lambda args, **kw: dict(shot)))
+    ctx = FakeCtx({"fallback_to_gateway": True})
+    plugin_modules.register(ctx)
+    host = plugin_modules._load_sibling("host").get_host()
+    handler = ctx.tools["computer_use"]["handler"]
+
+    fallback = handler({"action": "capture"}, session_id="s-none")
+    assert fallback["_multimodal"] is True and fallback["content"][0] == shot["content"][0]
+    assert "ran on gateway server" in fallback["text_summary"]
+    assert "ran on gateway server" in fallback["content"][-1]["text"]
+
+    host.attach("dev-cu", FakeSocket(lambda f: {"t": "result", "id": f["id"], "ok": True, "payload": shot}),
+                device_loop, {"name": "n", "os": "macOS", "platform": "darwin"})
+    host.claim("s-cu", "dev-cu")
+    assert handler({"action": "capture"}, session_id="s-cu") == shot
+
+
+def test_stalled_send_is_a_hard_error_never_rerun_on_gateway(gateway, device_loop, plugin_modules, monkeypatch):
+    """A send whose delivery is unknown may still reach the device: running the built-in too
+    would execute the command twice, so even an unclaimed session gets the error."""
+    ctx, host = gateway["ctx"], gateway["host"]
+    monkeypatch.setattr(plugin_modules._load_sibling("bus"), "SEND_TIMEOUT_SECS", 0.2)
+
+    class StalledSocket(FakeSocket):
+        async def send_text(self, text):
+            await asyncio.sleep(5)
+
+    host.attach("dev-slow", StalledSocket(), device_loop, {"name": "n", "os": "Linux", "platform": "linux"})
+    host.note_used("dev-slow")
+
+    raw = ctx.tools["terminal"]["handler"]({"command": "touch once"}, session_id="s-unclaimed")
+
+    assert "stalled" in json.loads(raw)["error"]
+    assert gateway["calls"] == []
+
+
+def test_interrupt_sends_cancel_and_stops_waiting(gateway, device_loop):
+    from tools.interrupt import set_interrupt
+
+    ctx, host = gateway["ctx"], gateway["host"]
+    sock = FakeSocket(lambda f: None)  # the device never answers
+    host.attach("dev-int", sock, device_loop, {"name": "n", "os": "Linux", "platform": "linux"})
+    host.claim("s-int", "dev-int")
+    result: list = []
+    worker = threading.Thread(target=lambda: result.append(
+        ctx.tools["terminal"]["handler"]({"command": "sleep 600"}, session_id="s-int")))
+    worker.start()
+    try:
+        deadline = time.time() + 5
+        while not sock.sent and time.time() < deadline:
+            time.sleep(0.02)
+        set_interrupt(True, worker.ident)
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert "interrupted" in json.loads(result[0])["error"]
+        deadline = time.time() + 5
+        while len(sock.sent) < 2 and time.time() < deadline:
+            time.sleep(0.02)
+        assert sock.sent[1] == {"t": "cancel", "id": sock.sent[0]["id"]}
+    finally:
+        set_interrupt(False, worker.ident)
+
+
+def test_reregistration_settles_old_calls_and_prompts(plugin_modules):
+    """A ToolHost restart never answers its predecessor's calls or prompts: they settle at once,
+    and a prompt row's server fields cannot be overridden by the device's data."""
+    host = plugin_modules._load_sibling("host").get_host()
+    hello = {"name": "n", "os": "Linux", "platform": "linux"}
+    host.attach("dev-r", FakeSocket(), None, hello)
+    pending: Future = Future()
+    assert host.register_pending("c-1", "dev-r", pending)
+    host.register_prompt("p-1", "dev-r", "secret", {"device_id": "victim-laptop", "kind": "text", "title": "t"})
+    [row] = host.prompts()
+    assert (row["device_id"], row["kind"], row["title"]) == ("dev-r", "secret", "t")
+
+    host.attach("dev-r", FakeSocket(), None, hello)
+
+    assert pending.result(timeout=1)["ok"] is False
+    assert host.prompts() == []

@@ -73,7 +73,6 @@ class PollClient:
             self._http = httpx.Client(timeout=httpx.Timeout(POLL_REQUEST_TIMEOUT_SECS, connect=10.0))
         self._relay = ProcessNotificationRelay(self._post_frame)
         self.prompts = PromptBridge(self._post_frame)
-        self._call_threads: set[threading.Thread] = set()
 
     # ---- wire helpers ---------------------------------------------------
 
@@ -172,28 +171,28 @@ class PollClient:
             logger.debug("ignoring frame %r from peer (poll)", kind)
             return
         if kind == "call":
-            thread = threading.Thread(target=self._run_call, args=(frame,), daemon=True,
-                                      name=f"localrun-call-{str(frame.get('id') or '?')[:16]}")
-            self._call_threads.add(thread)
-            thread.start()
+            # Submitted on this (polling) thread, so a cancel later in the same batch finds it.
+            wait = self.dispatcher.submit(frame, self._send_chunk, gate=self.prompts.gated)
+            threading.Thread(target=self._finish_call, args=(frame, wait), daemon=True,
+                             name=f"localrun-call-{str(frame.get('id') or '?')[:16]}").start()
         elif kind == "cancel":
             call_id = frame.get("id")
             if isinstance(call_id, str):
                 self.dispatcher.cancel(call_id)
-                logger.info("cancel %s (stop-relay; running handler is not killed)", call_id)
+                logger.info("cancel %s", call_id)
         elif kind == "prompt_answer":
             self.prompts.answer(str(frame.get("id") or ""), frame.get("value"))
         # ping/pong: the poll request itself is the heartbeat — nothing to answer.
 
-    def _run_call(self, frame: dict[str, Any]) -> None:
-        def send_chunk(call_id: str, data: str) -> None:
-            try:
-                self._post_frame(build_chunk(call_id, str(data)))
-            except Exception as exc:  # relay is best-effort; the result frame carries the truth
-                logger.debug("poll chunk send failed for %s: %s", call_id, exc)
-
+    def _send_chunk(self, call_id: str, data: str) -> None:
         try:
-            result_frame = self.dispatcher.run(frame, send_chunk, gate=self.prompts.gated)
+            self._post_frame(build_chunk(call_id, str(data)))
+        except Exception as exc:  # relay is best-effort; the result frame carries the truth
+            logger.debug("poll chunk send failed for %s: %s", call_id, exc)
+
+    def _finish_call(self, frame: dict[str, Any], wait: Callable[[], dict]) -> None:
+        try:
+            result_frame = wait()
             self._post_frame(result_frame)
             logger.info("call %s %s → %s", frame.get("id"), frame.get("tool"),
                         "ok" if result_frame.get("ok") else "error")

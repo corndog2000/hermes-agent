@@ -108,9 +108,28 @@ def test_claim_endpoints(client):
     assert tc.post("/devices/claim", json={"session_key": "s-1", "device_id": None}).status_code == 200
 
 
-def test_open_lan_mode_accepts_tokenless(client, monkeypatch):
+def test_tokenless_gateway_refuses_remote_devices(client):
+    """No plugin token and no dashboard credential: a non-loopback peer gets neither the
+    socket nor the poll transport (it would otherwise receive every routed tool call)."""
+    from starlette.websockets import WebSocketDisconnect
+
     tc, host = client
-    host.bind_config(lambda key, default=None: default)  # token unset → open LAN
-    with tc.websocket_connect("/ws") as ws:
-        ws.send_json({"t": "hello", "device_id": "dev-open", "name": "n", "os": "x", "platform": "y"})
+    host.bind_config(lambda key, default=None: default)  # token unset
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with tc.websocket_connect("/ws") as ws:
+            ws.send_json({"t": "hello", "device_id": "dev-remote"})
+            ws.receive_json()
+    assert exc.value.code == 4403
+    hello = {"t": "hello", "device_id": "dev-remote", "name": "n", "os": "x", "platform": "y"}
+    assert tc.post("/poll/hello", json={"hello": hello}).status_code == 401
+    assert host.devices() == []
+
+
+def test_tokenless_gateway_admits_loopback_device(client):
+    """The same machine's ToolHost on a loopback-bound dashboard needs no token."""
+    tc, host = client
+    host.bind_config(lambda key, default=None: default)  # token unset
+    local = TestClient(tc.app, client=("127.0.0.1", 50000))
+    with local.websocket_connect("/ws") as ws:
+        ws.send_json({"t": "hello", "device_id": "dev-local", "name": "n", "os": "x", "platform": "y"})
         assert ws.receive_json()["t"] == "hello_ok"

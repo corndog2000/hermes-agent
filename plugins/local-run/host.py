@@ -2,19 +2,22 @@
 
 Loaded ONCE per gateway process under a pinned ``sys.modules`` key (``_hermes_localrun_host``)
 so the plugin package (``__init__.py``, loaded as ``hermes_plugins.<slug>``) and the dashboard
-router (``api.py``, loaded standalone by the web server) reach the SAME registry object without
-importing each other across their different module namespaces. ``get_host()`` is the entry
-point; everything else is internals.
+router (``api.py``, loaded standalone by the web server) reach the SAME registry without
+importing each other across their different module namespaces.
+
+State is per profile: ``get_host()`` returns the :class:`LocalRunHost` of the profile whose
+scope is bound (the registering profile in ``register()``, the request's profile in a dashboard
+route), so one profile's token, claims, devices and last-used affinity never route another's
+calls, and unloading the plugin in one profile closes only that profile's devices.
 
 Threading model: the WS handler runs on the gateway's asyncio loop (the loop is captured on
-first attach); tool-override handlers run on sync worker threads from ``model_tools`` dispatch.
+attach); tool-override handlers run on sync worker threads from ``model_tools`` dispatch.
 Crossing uses ``run_coroutine_threadsafe`` — the registry object itself only holds plain dicts
 under one ``threading.RLock``.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import threading
 import time
@@ -28,16 +31,9 @@ logger = logging.getLogger("local-run.host")
 
 AUDIT_LIMIT = 200
 CLAIM_PERSIST_LIMIT = 500
-# Audit entries older than this are pruned (plan §3: "audit log = the job frames
-# themselves, pruned on TTL"). The ring bound already caps volume; the TTL caps
-# how long one stale burst can push real history out.
-AUDIT_TTL_SECS = 7 * 24 * 3600.0
-# A pairing code that was never redeemed (nobody ran `toolhost pair`): expired
-# codes are pruned on every issue/redeem.
-PAIR_CODE_TTL_SECS = 600.0
-# A device-side prompt (vault password / 2FA code / card confirm) the pane hasn't
-# answered in this long is stale: the device's own wait expires first (its data
-# carries the timeout); this is only the gateway-side hygiene bound.
+# A device-side prompt (vault password / 2FA code / card confirm / approval) the pane hasn't
+# answered in this long is stale: the device's own wait expires first (its data carries the
+# timeout); this is only the gateway-side hygiene bound.
 PROMPT_TTL_SECS = 300.0
 # A long-poll device (plan §2 proxy fallback: WS upgrade refused, HTTPS long-poll
 # instead) refreshes on every /poll/work (client waits ~25s). Two missed polls
@@ -82,6 +78,21 @@ class Device:
                 "processes": list(self.processes)}
 
 
+def _device_from_hello(device_id: str, hello: dict[str, Any], **wire: Any) -> Device:
+    now = time.time()
+    return Device(
+        device_id=device_id,
+        name=str(hello.get("name") or device_id),
+        os_name=str(hello.get("os") or ""),
+        platform=str(hello.get("platform") or ""),
+        host_version=str(hello.get("host_version") or ""),
+        runtime_version=str(hello.get("runtime_version") or ""),
+        connected_at=now, last_seen=now,
+        processes=list(hello.get("processes") or []),
+        **wire,
+    )
+
+
 @dataclass
 class _Pending:
     device_id: str
@@ -90,17 +101,16 @@ class _Pending:
 
 @dataclass
 class _Prompt:
-    """One device→gateway prompt awaiting the pane's answer (vault fill UX over the WS)."""
+    """One device→gateway prompt awaiting the pane's answer."""
     prompt_id: str
     device_id: str
     kind: str            # "secret" | "text" | "save_login" | "consent"
     data: dict[str, Any]
     created: float
-    future: ThreadFuture[Any]
 
 
 class LocalRunHost:
-    """Connected devices, per-session claims, in-flight calls, pending prompts, and the audit ring."""
+    """One profile's connected devices, session claims, in-flight calls, pending prompts and audit."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -112,13 +122,9 @@ class LocalRunHost:
         self._audit: deque[dict[str, Any]] = deque(maxlen=AUDIT_LIMIT)
         self._events: deque[dict[str, Any]] = deque(maxlen=AUDIT_LIMIT)
         self._state_persist: Optional[Callable[[dict[str, Any]], None]] = None
-        # P7 device keys: pairing codes (single-use), bound public keys, and the
-        # optional require_device_keys policy. Persisted through bind_pairing().
-        self._pair_codes: dict[str, dict[str, Any]] = {}   # code -> {expires, device_name}
-        self._device_keys: dict[str, dict[str, Any]] = {}  # device_id -> {pubkey, name, os, paired_at}
-        self._pairing_persist: Optional[Callable[[dict[str, Any]], None]] = None
+        self._get_config: Optional[Callable[[str, Any], Any]] = None
 
-    # ── persistence seam (PluginState lives in __init__.py; inject a writer) ──
+    # ── config + persistence seams (PluginContext lives in __init__.py) ──
     def bind_config(self, get_config: Callable[[str, Any], Any]) -> None:
         """Adopt the plugin settings reader (``ctx.get_config``); the standalone-loaded dashboard
         router has no ctx of its own and reads settings through here."""
@@ -126,7 +132,7 @@ class LocalRunHost:
             self._get_config = get_config
 
     def config(self, key: str, default: Any = None) -> Any:
-        getter = getattr(self, "_get_config", None)
+        getter = self._get_config
         if getter is None:
             return default
         try:
@@ -136,12 +142,12 @@ class LocalRunHost:
         return default if value is None else value
 
     def bind_persistence(self, persist: Callable[[dict[str, Any]], None], snapshot: dict[str, Any]) -> None:
-        """Adopt the persisted claims snapshot (``{"claims": {...}, "last_used": id}``) and start
-        writing through *persist*. Called from ``register()`` once ctx.state is available."""
+        """Adopt the persisted claims snapshot (``{"claims": {...}, "last_used": id}``) and write
+        through *persist* on every later change (never on bind: a CLI process that only discovers
+        plugins must not rewrite the gateway's state)."""
         with self._lock:
             self._restore(snapshot if isinstance(snapshot, dict) else {})
             self._state_persist = persist
-        self._persist_locked()
 
     def _restore(self, snapshot: dict[str, Any]) -> None:
         claims = snapshot.get("claims")
@@ -161,29 +167,12 @@ class LocalRunHost:
 
     # ── devices ──────────────────────────────────────────────────────────────
     def attach(self, device_id: str, ws: Any, loop: asyncio.AbstractEventLoop, hello: dict[str, Any]) -> Device:
-        """Register a device after its hello. A reconnect with the same id replaces the old
-        socket (the old task sees its socket die and exits without evicting this one)."""
+        """Register a WS device after its hello. A reconnect with the same id replaces the old
+        registration: its in-flight calls and prompts are settled (the restarted ToolHost will
+        never answer them) and its socket is closed."""
+        device = _device_from_hello(device_id, hello, ws=ws, loop=loop)
         with self._lock:
-            previous = self._devices.get(device_id)
-            device = Device(
-                device_id=device_id,
-                name=str(hello.get("name") or device_id),
-                os_name=str(hello.get("os") or ""),
-                platform=str(hello.get("platform") or ""),
-                host_version=str(hello.get("host_version") or ""),
-                runtime_version=str(hello.get("runtime_version") or ""),
-                ws=ws, loop=loop, connected_at=time.time(), last_seen=time.time(),
-                processes=list(hello.get("processes") or []),
-            )
-            self._devices[device_id] = device
-            register_socket(ws, loop)
-            if previous is not None and previous.ws is not None and previous.ws is not ws:
-                self._audit_event("device_replaced", device_id)
-                stale_ws = previous.ws
-                stale_loop = previous.loop
-                if stale_loop is not None and not stale_loop.is_closed():
-                    asyncio.run_coroutine_threadsafe(_close_ws(stale_ws), stale_loop)
-            self._audit_event("device_online", device_id)
+            self._replace_locked(device_id, device)
             return device
 
     def attach_poll(self, device_id: str, loop: asyncio.AbstractEventLoop,
@@ -192,34 +181,24 @@ class LocalRunHost:
         proxy, HTTPS long-poll instead). Same roster/audit as ``attach``; frames flow through
         ``outbox`` (a thread-safe ``queue.SimpleQueue`` of JSON strings) and liveness is the
         poll cadence (``POLL_STALE_SECS``), not a socket."""
+        device = _device_from_hello(device_id, hello, loop=loop, transport="poll", outbox=outbox)
         with self._lock:
-            previous = self._devices.get(device_id)
-            now = time.time()
-            device = Device(
-                device_id=device_id,
-                name=str(hello.get("name") or device_id),
-                os_name=str(hello.get("os") or ""),
-                platform=str(hello.get("platform") or ""),
-                host_version=str(hello.get("host_version") or ""),
-                runtime_version=str(hello.get("runtime_version") or ""),
-                loop=loop,
-                connected_at=now,
-                last_seen=now,
-                transport="poll",
-                outbox=outbox,
-            )
-            self._devices[device_id] = device
-            if previous is not None:
-                self._audit_event("device_replaced", device_id)
-                if previous.ws is not None and previous.loop is not None and not previous.loop.is_closed():
-                    asyncio.run_coroutine_threadsafe(_close_ws(previous.ws), previous.loop)
-            self._audit_event("device_online", device_id)
+            self._replace_locked(device_id, device)
             return device
+
+    def _replace_locked(self, device_id: str, device: Device) -> None:
+        previous = self._devices.get(device_id)
+        self._devices[device_id] = device
+        if previous is not None:
+            self._audit_event("device_replaced", device_id)
+            self._settle_device_locked(device_id, "device re-registered mid-call")
+            _schedule_close(previous)
+        self._audit_event("device_online", device_id)
 
     def enqueue_poll_frame(self, device_id: str, frame_json: str) -> None:
         """Hand one gateway→device frame to a poll device's outbox (worker thread;
         ``queue.SimpleQueue`` is thread-safe, no loop hop needed). Raises
-        ``KeyError`` when the device has no poll registration (caller falls back)."""
+        ``KeyError`` when the device has no poll registration (the frame was not queued)."""
         with self._lock:
             device = self._devices.get(device_id)
             if device is None or device.transport != "poll" or device.outbox is None:
@@ -236,16 +215,21 @@ class LocalRunHost:
                 return
             device.ws = None
             del self._devices[device_id]
-            unregister_socket(ws)
-            for call_id, pending in [(cid, p) for cid, p in self._pending.items() if p.device_id == device_id]:
-                if not pending.future.done():
-                    pending.future.set_result({"ok": False, "error": "local-run: device disconnected mid-call"})
-                self._pending.pop(call_id, None)
-            for prompt_id, prompt in [(pid, p) for pid, p in self._prompts.items() if p.device_id == device_id]:
-                if not prompt.future.done():
-                    prompt.future.set_result(None)
-                self._prompts.pop(prompt_id, None)
+            self._settle_device_locked(device_id, "device disconnected mid-call")
             self._audit_event("device_offline", device_id)
+
+    def _reachable_locked(self, device: Optional[Device]) -> bool:
+        """``device.reachable``; a poll device found past its stale window has its calls and
+        prompts settled here, so a worker never waits out the full tool timeout on a dead poller."""
+        if device is None:
+            return False
+        if device.reachable:
+            return True
+        if device.transport == "poll" and device.outbox is not None:
+            device.outbox = None
+            self._settle_device_locked(device.device_id, "device stopped polling mid-call")
+            self._audit_event("device_offline", device.device_id)
+        return False
 
     def get_device(self, device_id: str) -> Optional[Device]:
         with self._lock:
@@ -254,10 +238,12 @@ class LocalRunHost:
     def online_device(self, device_id: str) -> Optional[Device]:
         with self._lock:
             device = self._devices.get(device_id)
-            return device if device is not None and device.reachable else None
+            return device if self._reachable_locked(device) else None
 
     def devices(self) -> list[dict[str, Any]]:
         with self._lock:
+            for device in self._devices.values():
+                self._reachable_locked(device)
             return [d.public() for d in self._devices.values()]
 
     def touch(self, device_id: str) -> None:
@@ -269,31 +255,28 @@ class LocalRunHost:
     # ── claims (§4: explicit claim → last-used → configured default → none) ──
     def claim(self, session_key: str, device_id: Optional[str]) -> None:
         with self._lock:
+            previous = self._claims.pop(session_key, None)
             if device_id:
-                self._claims[session_key] = device_id
-            else:
-                self._claims.pop(session_key, None)
-            self._persist_locked()
+                self._claims[session_key] = device_id  # re-inserted last: the persisted trim keeps recent claims
+            if previous != (device_id or None):
+                self._persist_locked()
 
     def claim_for(self, session_key: str) -> Optional[str]:
         with self._lock:
             return self._claims.get(session_key)
 
     def route_device(self, session_key: Optional[str], *, default_device: str = "") -> Optional[Device]:
-        """The online device this session's tool calls should run on, or None (gateway runs it)."""
+        """The online device this session's tool calls should run on, or None.
+
+        A claimed session goes to its claimed device or nowhere: last-used and the default only
+        place sessions with no claim (plan §4), so a user who picked their machine never gets
+        another one."""
         with self._lock:
-            candidates: list[str] = []
-            if session_key:
-                claimed = self._claims.get(session_key)
-                if claimed:
-                    candidates.append(claimed)
-            if self._last_used:
-                candidates.append(self._last_used)
-            if default_device:
-                candidates.append(default_device)
+            claimed = self._claims.get(session_key) if session_key else None
+            candidates = [claimed] if claimed else [c for c in (self._last_used, default_device) if c]
             for device_id in candidates:
                 device = self._devices.get(device_id)
-                if device is not None and device.reachable:
+                if self._reachable_locked(device):
                     return device
             return None
 
@@ -308,8 +291,7 @@ class LocalRunHost:
         """Register under the same lock ``detach`` uses to fail pending calls: a device that
         already left can never strand this future (returns False → caller raises)."""
         with self._lock:
-            device = self._devices.get(device_id)
-            if device is None or not device.reachable:
+            if not self._reachable_locked(self._devices.get(device_id)):
                 return False
             self._pending[call_id] = _Pending(device_id, future)
             return True
@@ -319,44 +301,44 @@ class LocalRunHost:
             self._pending.pop(call_id, None)
 
     def resolve_pending(self, frame: dict[str, Any]) -> None:
+        """Settle a call from the device's result frame; results for unknown or already settled
+        ids (timed out, cancelled, device replaced) are dropped."""
+        from _hermes_localrun_protocol import is_multimodal
+
         call_id = frame.get("id", "")
         with self._lock:
             pending = self._pending.pop(call_id, None)
         if pending is None:
-            logger.debug("local-run: result for unknown call %s (timed out?)", call_id)
+            logger.debug("local-run: result for unknown call %s (timed out or cancelled)", call_id)
             return
-        if not pending.future.done():
-            if frame.get("ok"):
-                payload = frame.get("payload")
-                pending.future.set_result({"ok": True, "payload": payload if isinstance(payload, str) else json.dumps(payload, default=str)})
-            else:
-                pending.future.set_result({"ok": False, "error": str(frame.get("error") or "device call failed")})
+        if pending.future.done():
+            return
+        payload = frame.get("payload")
+        if not frame.get("ok"):
+            pending.future.set_result({"ok": False, "error": str(frame.get("error") or "device call failed")})
+        elif isinstance(payload, str) or is_multimodal(payload):
+            pending.future.set_result({"ok": True, "payload": payload})
+        else:
+            pending.future.set_result(
+                {"ok": False, "error": f"local-run: device sent an unsupported result payload ({type(payload).__name__})"})
 
-    def fail_device_pending(self, device_id: str, reason: str) -> None:
-        with self._lock:
-            for call_id, pending in [(cid, p) for cid, p in self._pending.items() if p.device_id == device_id]:
-                if not pending.future.done():
-                    pending.future.set_result({"ok": False, "error": f"local-run: {reason}"})
-                self._pending.pop(call_id, None)
-            for prompt_id, prompt in [(pid, p) for pid, p in self._prompts.items() if p.device_id == device_id]:
-                if not prompt.future.done():
-                    prompt.future.set_result(None)
-                self._prompts.pop(prompt_id, None)
+    def _settle_device_locked(self, device_id: str, reason: str) -> None:
+        for call_id, pending in [(cid, p) for cid, p in self._pending.items() if p.device_id == device_id]:
+            if not pending.future.done():
+                pending.future.set_result({"ok": False, "error": f"local-run: {reason}"})
+            del self._pending[call_id]
+        for prompt_id in [pid for pid, p in self._prompts.items() if p.device_id == device_id]:
+            del self._prompts[prompt_id]
 
     def new_call_id(self) -> str:
         return uuid.uuid4().hex
 
-    # ── device prompts (vault fill UX: secret / text / consent, answered by the pane) ──
-    def register_prompt(self, prompt_id: str, device_id: str, kind: str,
-                        data: dict[str, Any], future: ThreadFuture[Any]) -> bool:
-        """Track one pending device prompt; False when the device already left."""
+    # ── device prompts (vault/2FA/save-login/approval consent, answered by the pane) ──
+    def register_prompt(self, prompt_id: str, device_id: str, kind: str, data: dict[str, Any]) -> None:
+        """Track one pending device prompt; ignored when the device already left."""
         with self._lock:
-            device = self._devices.get(device_id)
-            if device is None or not device.reachable:
-                return False
-            self._prompts[prompt_id] = _Prompt(prompt_id, device_id, kind, dict(data),
-                                               time.time(), future)
-            return True
+            if self._reachable_locked(self._devices.get(device_id)):
+                self._prompts[prompt_id] = _Prompt(prompt_id, device_id, kind, dict(data), time.time())
 
     def take_prompt(self, prompt_id: str) -> Optional[_Prompt]:
         """Claim a pending prompt for answering (exactly one answer wins); None if gone."""
@@ -364,16 +346,15 @@ class LocalRunHost:
             return self._prompts.pop(prompt_id, None)
 
     def prompts(self) -> list[dict[str, Any]]:
-        """Pending prompts for the pane; secret answers never appear here (only the request)."""
+        """Pending prompts for the pane; secret answers never appear here (only the request).
+        The server's fields win over the device's data: a device cannot relabel its prompt as
+        another device's (the Desktop shows a prompt only on the machine it names)."""
         now = time.time()
         with self._lock:
-            stale = [pid for pid, p in self._prompts.items() if now - p.created > PROMPT_TTL_SECS]
-            for pid in stale:
-                prompt = self._prompts.pop(pid)
-                if not prompt.future.done():
-                    prompt.future.set_result(None)  # expired: the device fails closed
-            return [{"prompt_id": p.prompt_id, "device_id": p.device_id, "kind": p.kind,
-                     "age_secs": round(now - p.created, 1), **p.data} for p in self._prompts.values()]
+            for prompt_id in [pid for pid, p in self._prompts.items() if now - p.created > PROMPT_TTL_SECS]:
+                del self._prompts[prompt_id]  # the device's own bounded wait already failed closed
+            return [{**p.data, "prompt_id": p.prompt_id, "device_id": p.device_id, "kind": p.kind,
+                     "age_secs": round(now - p.created, 1)} for p in self._prompts.values()]
 
     # ── audit / events ───────────────────────────────────────────────────────
     def _audit_event(self, kind: str, device_id: str, **extra: Any) -> None:
@@ -397,6 +378,25 @@ class LocalRunHost:
     def audit(self) -> list[dict[str, Any]]:
         return list(self._audit)
 
+    def close(self) -> None:
+        """Unload: fail everything still waiting on a device (no worker thread hangs past unload)
+        and close every device socket; their serve loops then exit on their own."""
+        with self._lock:
+            for device_id, device in list(self._devices.items()):
+                self._settle_device_locked(device_id, "plugin unloaded")
+                _schedule_close(device)
+            self._devices.clear()
+
+
+def _schedule_close(device: Device) -> None:
+    loop = device.loop
+    if device.ws is None or loop is None or loop.is_closed():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_close_ws(device.ws), loop)
+    except RuntimeError:  # loop stopped between the check and the hop
+        logger.debug("local-run: socket loop for %s already gone", device.device_id)
+
 
 async def _close_ws(ws: Any) -> None:
     try:
@@ -405,45 +405,29 @@ async def _close_ws(ws: Any) -> None:
         logger.debug("closing superseded device socket failed", exc_info=True)
 
 
-_HOST: Optional[LocalRunHost] = None
-_HOST_LOCK = threading.Lock()
-
-# Sockets attached through api.py so unload can close them (the plugin host child has none).
-_WS_CLEANUP: set[Any] = set()
+_HOSTS: dict[str, LocalRunHost] = {}
+_HOSTS_LOCK = threading.Lock()
 
 
-def get_host() -> LocalRunHost:
-    """Process-wide singleton (import path agnostic: the two loaders have different packages)."""
-    global _HOST
-    with _HOST_LOCK:
-        if _HOST is None:
-            _HOST = LocalRunHost()
-        return _HOST
+def profile_key() -> str:
+    """The bound profile's key (the scope ``register()`` and every dashboard route run in)."""
+    from hermes_constants import hermes_home_key
+    return hermes_home_key()
 
 
-def register_socket(ws: Any, loop: asyncio.AbstractEventLoop) -> None:
-    _WS_CLEANUP.add(ws)
-    try:  # close_all needs the loop later; exotic doubles without __dict__ can't carry it
-        ws._localrun_loop = loop
-    except (AttributeError, TypeError):
-        pass
+def get_host(key: Optional[str] = None) -> LocalRunHost:
+    """The host for profile *key* (default: the bound profile), created on first use."""
+    key = key or profile_key()
+    with _HOSTS_LOCK:
+        host = _HOSTS.get(key)
+        if host is None:
+            host = _HOSTS[key] = LocalRunHost()
+        return host
 
 
-def unregister_socket(ws: Any) -> None:
-    _WS_CLEANUP.discard(ws)
-
-
-def close_all() -> None:
-    """ctx.on_unload: close device sockets (their serve loops detach themselves) and fail
-    everything still waiting on a device so no worker thread hangs past unload."""
-    host = get_host()
-    for device in [d for d in host.devices() if d["online"]]:
-        host.fail_device_pending(device["device_id"], "plugin unloaded")
-    for ws in list(_WS_CLEANUP):
-        loop = getattr(ws, "_localrun_loop", None)
-        if loop is not None and not loop.is_closed():
-            try:
-                asyncio.run_coroutine_threadsafe(_close_ws(ws), loop)
-            except RuntimeError:  # loop already gone
-                pass
-    _WS_CLEANUP.clear()
+def close_host(key: str) -> None:
+    """``ctx.on_unload`` for one profile: only that profile's devices and waits are closed."""
+    with _HOSTS_LOCK:
+        host = _HOSTS.pop(key, None)
+    if host is not None:
+        host.close()

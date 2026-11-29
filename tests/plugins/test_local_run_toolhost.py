@@ -39,8 +39,6 @@ def test_from_env_requires_ws_url(toolhost_config, monkeypatch):
 
 
 def test_device_id_persists_across_calls(toolhost_config, tmp_path):
-    import os
-
     first = toolhost_config.from_env()
     second = toolhost_config.from_env()
     assert first.device_id == second.device_id
@@ -49,6 +47,17 @@ def test_device_id_persists_across_calls(toolhost_config, tmp_path):
     # explicit env id wins over the persisted one
     third = toolhost_config.from_env({**os.environ, "LOCALRUN_DEVICE_ID": "explicit-id"})
     assert third.device_id == "explicit-id"
+
+
+def test_ticket_and_credentials_never_reach_logs(toolhost_config, capsys):
+    config = toolhost_config.from_env({
+        **os.environ, "LOCALRUN_WS_URL": "wss://gw.example/api/plugins/local-run/ws?ticket=t-secret",
+        "LOCALRUN_TOKEN": "plugin-secret", "LOCALRUN_WS_HEADERS": '{"Authorization": "Bearer oauth-secret"}'})
+    toolhost_config.log_config(config)
+    logged = capsys.readouterr().err + repr(config)
+    assert "wss://gw.example/api/plugins/local-run/ws" in logged
+    for secret in ("t-secret", "oauth-secret", "plugin-secret"):
+        assert secret not in logged
 
 
 @pytest.fixture()
@@ -63,14 +72,9 @@ def toolhost_path(tmp_path, monkeypatch):
             del sys.modules[key]
 
 
-def test_dispatch_runs_real_registry_tools(toolhost_path, monkeypatch):
-    import model_tools
-
+def test_dispatch_runs_real_registry_tools(toolhost_path):
     from toolhost.dispatch import ToolDispatcher
 
-    # dispatcher.run() sets HERMES_SAFE_MODE process-wide — correct in the device
-    # child process, but it would poison plugin discovery for every later test.
-    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     d = ToolDispatcher()
     try:
         result = d.run({"id": "c1", "tool": "terminal", "args": {"command": "echo toolhost-unit"}, "timeout_secs": 60})
@@ -83,12 +87,9 @@ def test_dispatch_runs_real_registry_tools(toolhost_path, monkeypatch):
         d.shutdown()
 
 
-def test_dispatch_timeout_returns_error_frame(toolhost_path, monkeypatch):
-    import model_tools
-
+def test_dispatch_timeout_returns_error_frame(toolhost_path):
     from toolhost.dispatch import ToolDispatcher
 
-    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     d = ToolDispatcher()
     try:
         # timeout_secs bounds the *gateway-side* wait frame; the sleep must outlive it.

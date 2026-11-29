@@ -3,22 +3,31 @@
 Environment: ``LOCALRUN_WS_URL`` (required), ``LOCALRUN_TOKEN`` (secret),
 ``LOCALRUN_DEVICE_ID`` (else persisted under the state dir),
 ``LOCALRUN_DEVICE_NAME`` (else the hostname), ``LOCALRUN_WS_HEADERS``
-(JSON object of extra handshake headers from the app's remote connection).
-SIGTERM/SIGINT stop the client gracefully (close the socket, shut the worker
-pool down, exit 0).
+(JSON object of extra handshake headers from the app's remote connection),
+``LOCALRUN_TRANSPORT`` (ws | poll | auto, default auto). The credential-bearing
+variables are removed from the environment once read, so tool children never
+inherit them. SIGTERM/SIGINT stop the client gracefully (close the socket,
+shut the worker pool down, exit 0).
+
+Subcommands: ``deps check|install`` (browser dependencies) and
+``computer-use check|install|grant`` (Computer-Use onboarding) answer the
+Desktop's setup questions on this machine and exit without dialing.
 """
 from __future__ import annotations
 
 import logging
 import signal
 import sys
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger("toolhost")
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
     # ``python -m toolhost deps check|install`` answers the Desktop onboarding UI's
     # browser-dependency questions on this machine and exits; it never dials the gateway.
     if argv and argv[0] == "deps":
@@ -31,9 +40,30 @@ def main(argv: Optional[list[str]] = None) -> int:
         from .computer_use_deps import run as run_computer_use
         return run_computer_use(argv[1:])
 
-    from . import __version__
-    from .client import AUTH_EXIT_CODE, AuthRejected, ToolhostClient
-    from .config import ConfigError, from_env, log_config
+    state: dict[str, Any] = {"client": None, "stop": False}
+
+    def _handle_signal(signum: int, _frame) -> None:
+        # Signal handlers run on the main thread between bytecodes; stop() is
+        # thread-safe and wakes the reconnect sleep, so this cannot deadlock
+        # against the event loop we are currently blocked in. The flag covers a
+        # signal that lands before a client exists (tool imports take seconds).
+        logger.info("received signal %s; stopping", signum)
+        state["stop"] = True
+        client = state["client"]
+        if client is not None:
+            client.stop()
+
+    previous = {sig: signal.signal(sig, _handle_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        return _serve(state)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _serve(state: dict[str, Any]) -> int:
+    from .client import AUTH_EXIT_CODE
+    from .config import ConfigError, from_env, log_config, scrub_secret_env
     from .dispatch import disable_plugin_loading
 
     # Kill plugin loading before anything can lazily discover: the ToolHost executes
@@ -45,57 +75,71 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"toolhost: {exc}", file=sys.stderr)
         return 2
+    finally:
+        scrub_secret_env()
     log_config(config)
+    _recover_processes()
 
-    def _build_client(kind: str):
-        if kind == "poll":
-            from .poll_client import PollClient
-            return PollClient(config, host_version=__version__)
-        return ToolhostClient(config, host_version=__version__)
-
-    holder: dict = {"client": None}
-
-    def _handle_signal(signum: int, _frame) -> None:
-        # Signal handlers run on the main thread between bytecodes; stop() is
-        # thread-safe and wakes the reconnect sleep, so this cannot deadlock
-        # against the event loop we are currently blocked in.
-        client = holder["client"]
-        if client is not None:
-            logger.info("received signal %s; stopping", signum)
-            client.stop()
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, _handle_signal)
-
-    def _run_client(kind: str) -> int:
-        # Built here (not earlier): run_forever() configures logging first, and
-        # the signal handler needs the instance this call actually runs.
-        client = _build_client("poll" if kind == "poll" else "ws")
-        holder["client"] = client
-        try:
-            client.run_forever()
-        except AuthRejected as exc:
-            # An auth refusal cannot be retried with this spawn's credential (a
-            # remote ticket is single-use). EX_TEMPFAIL tells the Desktop
-            # supervisor this was an unexpected exit: it respawns, and the fresh
-            # spawn evaluates the LOCALRUN_* bridge again (fresh ticket).
-            print(f"toolhost: {exc}", file=sys.stderr)
-            return AUTH_EXIT_CODE
-        return 0
-
-    exit_code = _run_client(config.transport)
-    if exit_code == AUTH_EXIT_CODE and config.transport == "auto":
-        # The WS dial was refused — the exact failure the plan §2 fallback exists
-        # for (a reverse proxy that rejects upgrades; long-poll rides plain HTTPS,
-        # which demonstrably passes). Same auth headers, no WS involvement.
-        print("toolhost: WS handshake refused; falling back to HTTPS long-poll transport",
+    exit_code = _run_client(config, "poll" if config.transport == "poll" else "ws", state)
+    if exit_code is not None:
+        return exit_code
+    if config.transport != "auto":
+        return AUTH_EXIT_CODE
+    # The WS upgrade was refused — the exact failure the plan §2 fallback exists for
+    # (a reverse proxy that rejects upgrades; long-poll rides plain HTTPS, which
+    # demonstrably passes). Same auth headers, no WS involvement.
+    print("toolhost: WS handshake refused; falling back to HTTPS long-poll transport",
+          file=sys.stderr)
+    try:
+        exit_code = _run_client(config, "poll", state)
+    except ImportError as exc:  # payload python without httpx
+        print(f"toolhost: poll transport unavailable ({exc}); keeping WS refusal exit",
               file=sys.stderr)
-        try:
-            exit_code = _run_client("poll")
-        except ImportError as exc:  # payload python without httpx
-            print(f"toolhost: poll transport unavailable ({exc}); keeping WS refusal exit",
-                  file=sys.stderr)
-    return exit_code
+        exit_code = None
+    return AUTH_EXIT_CODE if exit_code is None else exit_code
+
+
+def _run_client(config, kind: str, state: dict[str, Any]) -> Optional[int]:
+    """Serve on one transport; the exit code, or None when the WS upgrade was refused."""
+    from . import __version__
+    from .client import AUTH_EXIT_CODE, AuthRejected, HandshakeRefused, ToolhostClient
+
+    if state["stop"]:
+        return 0
+    if kind == "poll":
+        from .poll_client import PollClient
+        client = PollClient(config, host_version=__version__)
+    else:
+        client = ToolhostClient(config, host_version=__version__)
+    state["client"] = client
+    if state["stop"]:  # the signal landed while the client was being built
+        return 0
+    try:
+        client.run_forever()
+    except AuthRejected as exc:
+        # An auth refusal cannot be retried with this spawn's credential (a remote
+        # ticket is single-use). EX_TEMPFAIL tells the Desktop supervisor this was
+        # an unexpected exit: it respawns, and the fresh spawn evaluates the
+        # LOCALRUN_* bridge again (fresh ticket).
+        print(f"toolhost: {exc}", file=sys.stderr)
+        return None if isinstance(exc, HandshakeRefused) else AUTH_EXIT_CODE
+    return 0
+
+
+def _recover_processes() -> None:
+    """Re-adopt background processes an earlier ToolHost child left running (their
+    checkpoint lives under HERMES_HOME), so the first ``hello`` declares them and
+    ``process_manage`` still reaches them, as the gateway does at startup. With a
+    ticketed URL every dropped socket ends the child, so this runs on every respawn."""
+    from tools.process_registry import process_registry
+
+    try:
+        recovered = process_registry.recover_from_checkpoint()
+    except Exception as exc:  # recovery is best-effort; serving tools is not
+        logger.warning("process checkpoint recovery failed: %s", exc, exc_info=True)
+        return
+    if recovered:
+        logger.info("recovered %d background process(es) from the checkpoint", recovered)
 
 
 if __name__ == "__main__":

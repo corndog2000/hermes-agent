@@ -24,6 +24,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 # Rough figure for the pinned cua-driver artifact (pm/lock.json darwin ships a
@@ -34,6 +36,9 @@ CUA_DRIVER_ESTIMATE_BYTES = 150 * 1024 * 1024
 
 # Stable warning codes the UI localizes (unknown codes render verbatim).
 WARN_WAYLAND = "wayland_x11_recommended"
+
+# ``computer_use.backend`` when unset: cua-driver, the one this module installs and grants.
+DEFAULT_BACKEND = "cua"
 
 
 logger = logging.getLogger("toolhost.computer_use_deps")
@@ -59,24 +64,25 @@ def _status() -> dict[str, Any]:
                 "accessibility": None, "screen_recording": None, "error": f"status probe failed: {exc}"}
 
 
-def _display_server() -> Optional[str]:
+def _display_server(platform: str, environ: Mapping[str, str]) -> Optional[str]:
     """Linux session kind: 'wayland' | 'x11' | 'none' | None (off Linux)."""
-    if sys.platform != "linux":
+    if platform != "linux":
         return None
-    if os.environ.get("WAYLAND_DISPLAY"):
+    if environ.get("WAYLAND_DISPLAY"):
         return "wayland"
-    return "x11" if os.environ.get("DISPLAY") else "none"
+    return "x11" if environ.get("DISPLAY") else "none"
 
 
-def _native_wayland_opt_in() -> bool:
-    """``computer_use.native_wayland`` (the env var cua_driver_child_env sets from it)."""
+def _computer_use_config() -> dict[str, Any]:
+    """The profile's ``computer_use`` config section ({} when unreadable)."""
     try:
         from hermes_cli.config import load_config
 
-        return bool(load_config().get("computer_use", {}).get("native_wayland", False))
+        section = load_config().get("computer_use")
     except Exception:
-        logger.debug("native_wayland config read failed", exc_info=True)
-        return False
+        logger.debug("computer_use config read failed", exc_info=True)
+        return {}
+    return section if isinstance(section, dict) else {}
 
 
 def _store_disk() -> tuple[Optional[str], Optional[int]]:
@@ -90,19 +96,16 @@ def _store_disk() -> tuple[Optional[str], Optional[int]]:
         return None, None  # no PM store on this machine: the UI skips the disk row
 
 
-def check_report() -> dict[str, Any]:
+def check_report(platform: str = sys.platform, environ: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """One JSON-safe report of everything the Computer-Use onboarding UI needs."""
     st = _status()
     installed = bool(st.get("installed"))
-    try:  # a non-default backend (plugin driver) changes what install/grant mean
-        from plugins.computer_use import DEFAULT_BACKEND, configured_backend_name
-
-        backend = configured_backend_name() or DEFAULT_BACKEND
-    except Exception:
-        logger.debug("computer-use backend probe failed; assuming default", exc_info=True)
-        backend = "cua"
-    display = _display_server()
-    wayland_opt_in = display == "wayland" and _native_wayland_opt_in()
+    cfg = _computer_use_config()
+    # A non-default backend (plugin driver) changes what install/grant mean.
+    backend = str(cfg.get("backend") or "").strip() or DEFAULT_BACKEND
+    display = _display_server(platform, os.environ if environ is None else environ)
+    # computer_use.native_wayland: the bridge cua_driver_child_env sets from it.
+    wayland_opt_in = display == "wayland" and bool(cfg.get("native_wayland", False))
     warnings: list[str] = []
     # cua-driver drives via X11/Wayland bridges; a plain Wayland session without
     # the native_wayland opt-in means captures/inputs go through XWayland and
@@ -111,7 +114,7 @@ def check_report() -> dict[str, Any]:
         warnings.append(WARN_WAYLAND)
     store_root, free_bytes = _store_disk()
     return {
-        "platform": st.get("platform", sys.platform),
+        "platform": st.get("platform", platform),
         "platform_supported": st.get("platform_supported", False),
         "backend": backend,
         "installed": installed,
@@ -153,24 +156,32 @@ def _resolve_binary() -> Optional[str]:
         return None
 
 
+def _app_bundle(binary: str) -> Optional[str]:
+    """The CuaDriver.app that carries *binary* (``….app/Contents/MacOS/cua-driver``), if any.
+    Derived from the resolved binary only, never an /Applications lookup that could
+    name a different install."""
+    head, marker, _ = os.path.realpath(binary).partition(".app/Contents/MacOS/")
+    return head + ".app" if marker else None
+
+
 def _macos_register_app() -> None:
-    """Best-effort ``lsregister`` of the signed CuaDriver.app after install.
+    """Best-effort ``lsregister`` of the CuaDriver.app after install.
 
     Mirrors what ``hermes computer-use install`` does on macOS (host integration
     part): TCC grant rows are keyed to the registered CuaDriver.app identity, so
     an unregistered bundle can make the grant dialog point at nothing. A failure
-    here never fails the install — the tool still starts the daemon on demand.
+    here never fails the install — the tool still starts the daemon on demand
+    (and verifies the bundle's signature before launching it).
     """
     if sys.platform != "darwin":
         return
+    binary = _resolve_binary()
+    app = _app_bundle(binary) if binary else None
+    if not app:
+        return
     try:
-        from tools.computer_use.cua_backend_daemon import _resolve_cua_driver_app_path
-
-        app = _resolve_cua_driver_app_path(_resolve_binary())
-        if not app:
-            return
         subprocess.run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/"
-                        "LaunchServices.framework/Support/lsregister", "-f", str(app)],
+                        "LaunchServices.framework/Support/lsregister", "-f", app],
                        capture_output=True, text=True, timeout=15, check=False)
     except Exception as exc:
         logger.debug("macOS app registration failed", exc_info=True)
@@ -202,16 +213,16 @@ def install(progress: Optional[Callable[[str, int, int, str], None]] = None) -> 
     return 0 if report["installed"] else 1
 
 
-def grant() -> int:
+def grant(platform: str = sys.platform) -> int:
     """Run ``cua-driver permissions grant`` (macOS), streaming its output as JSONL.
 
     Same command ``hermes computer-use permissions grant`` runs; not reused
     directly because it writes through the inherited stdout fd (bypassing a
     redirect), and the Desktop needs every line on the pipe. Exit codes mirror
     tools.computer_use.permissions.request_permissions_grant: 0 ok, 2 binary
-    missing, 64 non-macOS (no TCC model to grant).
+    missing or timed out, 64 non-macOS (no TCC model to grant).
     """
-    if sys.platform != "darwin":
+    if platform != "darwin":
         _emit({"event": "error", "error": "Computer Use permissions are a macOS concept; nothing to grant here."})
         return 64
     binary = _resolve_binary()
@@ -226,20 +237,31 @@ def grant() -> int:
         logger.debug("cua-driver permissions grant spawn failed", exc_info=True)
         _emit({"event": "error", "error": f"cua-driver permissions grant failed: {exc}"})
         return 2
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.rstrip()
-        if line:
-            _emit({"event": "grant_line", "line": line})
-    try:
-        code = proc.wait(timeout=GRANT_TIMEOUT_SECS)
-    except subprocess.TimeoutExpired:
+    # The deadline must run while the output loop blocks: the driver holds stdout
+    # open as long as it lives, so a wait() after the loop would never time out.
+    expired = threading.Event()
+
+    def _expire() -> None:
+        expired.set()
         proc.kill()
-        proc.wait()
+
+    timer = threading.Timer(GRANT_TIMEOUT_SECS, _expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                _emit({"event": "grant_line", "line": line})
+        code = proc.wait()
+    finally:
+        timer.cancel()
+    if expired.is_set():
         _emit({"event": "error",
                "error": f"cua-driver permissions grant timed out after {GRANT_TIMEOUT_SECS}s"})
         return 2
-    _emit({"event": "report", **check_report()})
+    _emit({"event": "report", **check_report(platform)})
     return code
 
 

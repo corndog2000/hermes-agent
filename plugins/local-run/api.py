@@ -2,15 +2,21 @@
 
 Mounted at ``/api/plugins/local-run/`` by the web server (loaded standalone, so NO relative
 imports here — host/bus state comes through the pinned ``_hermes_localrun_host`` sys.modules
-key, the same object the plugin package uses).
+key, the same object the plugin package uses). Every route runs in the requesting profile's
+scope, so ``_host()`` is that profile's device registry.
 
-The WS route is the device boundary: auth = shared bearer (``settings.token``) until per-device
-keys land (P7). The consent/disabled gate already ran before this router (PluginApiWebSocketGate
-+ dashboard auth); this module only checks the token and the hello handshake.
+The device boundary is ``/ws`` and ``/poll/*``. Core HTTP auth covers the REST routes, but a
+WebSocket upgrade only passes the plugin gate's Host/Origin/peer check, which admits any peer on
+a gated or non-loopback dashboard. So both device transports admit a device here only when it
+presents the plugin ``token``, or the dashboard's own credential (``?token=``/``?ticket=``/
+native grant on the socket, the session token or gated session over HTTP), or — with no plugin
+token configured — when the dashboard is loopback-bound and the device connects from loopback.
 """
 from __future__ import annotations
 
 import asyncio
+import hmac
+import ipaddress
 import json
 import logging
 import queue
@@ -19,6 +25,7 @@ import time
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket
+from starlette.requests import HTTPConnection
 
 logger = logging.getLogger("local-run.api")
 router = APIRouter()
@@ -28,6 +35,8 @@ PING_INTERVAL_SECS = 20.0
 # Two missed pings (40s) + margin: silence past this closes the socket. The device also pongs,
 # so any live traffic resets the deadline.
 DEAD_SECS = 65.0
+# The ``{"device_id", "frame"}`` / ``{"hello"}`` wrapper around one frame on the poll routes.
+POLL_ENVELOPE_BYTES = 4096
 
 
 def _load_pinned(name: str):
@@ -55,27 +64,57 @@ def _load_pinned(name: str):
 
 
 def _host():
+    """The requesting profile's host (protocol pinned first: host resolves it from sys.modules)."""
     try:
-        module = sys.modules.get("_hermes_localrun_host") or _load_pinned("host")
+        _load_pinned("protocol")
+        module = _load_pinned("host")
     except ImportError as exc:
         raise HTTPException(status_code=503, detail=f"local-run host unavailable: {exc}") from exc
     return module.get_host()
 
 
-def _authorize(request_headers, host) -> Optional[str]:
-    """None when authorized, else the refusal reason. Empty configured token = open LAN mode
-    (the v1 behaviour on a home network): refuse only when a token IS configured."""
+def _supplied_token(headers) -> str:
+    # x-local-run-token wins: behind a remote gateway the Authorization header belongs to the
+    # connection's own credential (the OAuth session the proxy and gateway auth layers check),
+    # and the plugin token carries its slot.
+    supplied = str(headers.get("x-local-run-token", "") or "")
+    if supplied:
+        return supplied
+    header = str(headers.get("authorization", "") or "")
+    return header[len("bearer "):].strip() if header.lower().startswith("bearer ") else ""
+
+
+def _dashboard_admits(conn: HTTPConnection, *, websocket: bool) -> bool:
+    """The dashboard's own credential check for this connection (kanban's socket runs the same)."""
+    if websocket:
+        from hermes_cli import web_server_chat
+        return bool(web_server_chat._ws_auth_ok(conn))
+    from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
+    return admitted_for_sensitive_route(conn)
+
+
+def _loopback_device(conn: HTTPConnection) -> bool:
+    """A loopback peer on a loopback-bound, ungated dashboard: the same machine's ToolHost."""
+    from hermes_cli import web_server_chat
+    if web_server_chat._ws_auth_mode() != "loopback":
+        return False
+    try:
+        return ipaddress.ip_address(conn.client.host if conn.client else "").is_loopback
+    except ValueError:
+        return False
+
+
+def _refusal(conn: HTTPConnection, host, *, websocket: bool) -> Optional[str]:
+    """None when the device may connect, else the refusal reason (see the module docstring)."""
     expected = str(host.config("token", "") or "")
-    if not expected:
+    supplied = _supplied_token(conn.headers)
+    if expected and supplied and hmac.compare_digest(supplied.encode(), expected.encode()):
         return None
-    # x-local-run-token wins: behind a remote gateway the Authorization header
-    # belongs to the connection's own credential (the OAuth session the proxy
-    # and gateway auth layers check), and the plugin token carries its slot.
-    supplied = str(request_headers.get("x-local-run-token", "") or "") if hasattr(request_headers, "get") else ""
-    if not supplied:
-        header = request_headers.get("authorization", "") if hasattr(request_headers, "get") else ""
-        supplied = header.removeprefix("Bearer ").strip() if header.lower().startswith("bearer ") else ""
-    return "bad-token" if supplied != expected else None
+    if _dashboard_admits(conn, websocket=websocket):
+        return None
+    if not expected and _loopback_device(conn):
+        return None
+    return "bad-token" if expected else "unauthenticated"
 
 
 @router.get("/health")
@@ -134,15 +173,14 @@ def _register_prompt_event(host, device_id: str, frame: dict[str, Any]) -> None:
     if kind not in ("secret", "text", "save_login", "consent"):
         logger.debug("local-run: unknown prompt kind %r from %s", kind, device_id)
         return
-    from concurrent.futures import Future as ThreadFuture
-    host.register_prompt(prompt_id, device_id, kind, data, ThreadFuture())
+    host.register_prompt(prompt_id, device_id, kind, data)
 
 
 @router.get("/prompts")
 async def list_prompts(request: Request) -> dict[str, Any]:
-    """Device prompts waiting for a human (vault master password / 2FA code /
-    save-login / payment-card consent). The Desktop pane polls this and renders one
-    form per kind; only the REQUEST is visible here — answers travel one way."""
+    """Device prompts waiting for a human (vault master password / 2FA code / save-login /
+    payment-card or command-approval consent). The Desktop pane polls this and renders one form
+    per kind; only the REQUEST is visible here — answers travel one way."""
     return {"prompts": _host().prompts()}
 
 
@@ -159,12 +197,9 @@ async def answer_prompt(request: Request) -> dict[str, Any]:
     if prompt is None:
         raise HTTPException(status_code=404, detail=f"no pending prompt: {prompt_id}")
     proto = _load_pinned("protocol")
-    frame = json.dumps(proto.build_prompt_answer(prompt_id, body.get("value")), default=str)
-    device = host.get_device(prompt.device_id)
-    if device is None or not device.reachable or (
-            device.transport != "poll" and (device.loop is None or device.loop.is_closed())):
-        if not prompt.future.done():
-            prompt.future.set_result(None)
+    frame = proto.encode_frame(proto.build_prompt_answer(prompt_id, body.get("value")))
+    device = host.online_device(prompt.device_id)
+    if device is None or (device.transport != "poll" and (device.loop is None or device.loop.is_closed())):
         raise HTTPException(status_code=410, detail="device is offline")
     try:
         if device.transport == "poll":
@@ -173,23 +208,18 @@ async def answer_prompt(request: Request) -> dict[str, Any]:
             await asyncio.wait_for(asyncio.wrap_future(
                 asyncio.run_coroutine_threadsafe(device.ws.send_text(frame), device.loop)), timeout=10)
     except Exception as exc:
-        if not prompt.future.done():
-            prompt.future.set_result(None)
         raise HTTPException(status_code=502, detail=f"device send failed: {exc}") from exc
-    if not prompt.future.done():
-        prompt.future.set_result(body.get("value"))
     return {"ok": True, "prompt_id": prompt_id}
 
 
 @router.websocket("/ws")
 async def toolhost_ws(ws: WebSocket) -> None:
     host = _host()
-    reason = _authorize(ws.headers, host)
-    if reason:
+    if _refusal(ws, host, websocket=True):
         # Close before accept: the client sees the same 403 handshake answer as the consent gate.
         await ws.close(code=4403)
         return
-    await ws.accept()
+    await ws.accept(subprotocol=getattr(ws, "_hermes_ws_subprotocol", None))
     device_id = ""
     try:
         hello = await _recv_frame(ws, HELLO_TIMEOUT_SECS)
@@ -218,6 +248,11 @@ async def _recv_frame(ws: WebSocket, timeout: Optional[float]) -> Optional[dict[
     raw = await asyncio.wait_for(coro, timeout) if timeout else await coro
     if raw is None:
         return None
+    max_bytes = _load_pinned("protocol").MAX_FRAME_BYTES
+    # A char is at most 4 UTF-8 bytes: only a long text can be over, so only that one is encoded.
+    if len(raw) * 4 > max_bytes and len(raw.encode("utf-8", "replace")) > max_bytes:
+        await ws.close(code=1009)  # message too big: the device's codec never sends one
+        return None
     try:
         frame = json.loads(raw)
     except json.JSONDecodeError:
@@ -230,6 +265,8 @@ def _handle_result(host, device_id: str, frame: dict) -> None:
 
 
 def _handle_device_event(host, device_id: str, frame: dict) -> None:
+    # process_notification events only reach this ring (and /audit): the gateway delivers
+    # background-process completions from its own per-process watchers (README, "Processes").
     host.record_event(device_id, frame)
     if frame.get("kind") == "prompt_request":
         _register_prompt_event(host, device_id, frame)
@@ -300,29 +337,41 @@ POLL_WAIT_DEFAULT_SECS = 25.0
 POLL_WAIT_MAX_SECS = 50.0
 
 
-def _poll_authorize(request: Request) -> None:
-    """Poll routes carry the plugin-token check the WS route does: the gateway's
-    global auth already let the request in, but a mis-proxied /api/plugins/* path
-    must not turn the roster into a public command channel."""
-    reason = _authorize(request.headers, _host())
+def _poll_authorize(request: Request, host) -> None:
+    """The device gate of ``/ws`` (see the module docstring), as HTTP 401."""
+    reason = _refusal(request, host, websocket=False)
     if reason:
         raise HTTPException(status_code=401, detail=reason)
+
+
+async def _poll_body(request: Request) -> Any:
+    """The JSON body, capped at one frame plus its envelope (413 past it, before buffering more)."""
+    limit = _load_pinned("protocol").MAX_FRAME_BYTES + POLL_ENVELOPE_BYTES
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise HTTPException(status_code=413, detail=f"poll body over the {limit}-byte frame limit")
+    try:
+        return json.loads(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="body must be JSON") from exc
 
 
 @router.post("/poll/hello")
 async def poll_hello(request: Request) -> dict[str, Any]:
     """Register a long-poll device with the same ``hello`` frame the WS handshake
     sends. Re-registration (reconnect after a restart) replaces the old poll
-    session and closes any stale WS the device left behind."""
-    _poll_authorize(request)
-    body = await request.json()
+    session, settles its in-flight calls and closes any stale WS the device left behind."""
+    host = _host()
+    _poll_authorize(request, host)
+    body = await _poll_body(request)
     hello = body.get("hello") if isinstance(body, dict) else None
     if not isinstance(hello, dict) or hello.get("t") != "hello":
         raise HTTPException(status_code=400, detail="hello frame required")
     device_id = str(hello.get("device_id") or "").strip()
     if not device_id:
         raise HTTPException(status_code=400, detail="device_id required")
-    host = _host()
     host.attach_poll(device_id, asyncio.get_running_loop(), hello, queue.SimpleQueue())
     logger.info("local-run: poll device %s registered", device_id)
     return {"ok": True, "heartbeat_secs": PING_INTERVAL_SECS}
@@ -334,8 +383,8 @@ async def poll_work(request: Request) -> dict[str, Any]:
     cap 50 — under typical proxy read timeouts), returns ``{"frames": [...]}``
     (JSON strings, protocol-verbatim) as soon as one lands. An empty list just
     means "poll again" — the request itself is the heartbeat."""
-    _poll_authorize(request)
     host = _host()
+    _poll_authorize(request, host)
     device_id = request.query_params.get("device_id", "")
     device = host.get_device(device_id) if device_id else None
     if device is None or device.transport != "poll" or device.outbox is None:
@@ -370,13 +419,14 @@ async def poll_work(request: Request) -> dict[str, Any]:
 async def poll_frame(request: Request) -> dict[str, Any]:
     """One device→gateway frame (``{"device_id", "frame"}``): result, event, pong,
     prompt_request — handled exactly like the WS receive path."""
-    _poll_authorize(request)
-    body = await request.json()
+    host = _host()
+    _poll_authorize(request, host)
+    body = await _poll_body(request)
     device_id = str(body.get("device_id") or "") if isinstance(body, dict) else ""
     frame = body.get("frame") if isinstance(body, dict) else None
-    if _host().get_device(device_id) is None:
+    if host.get_device(device_id) is None:
         raise HTTPException(status_code=404, detail=f"unknown device: {device_id}")
     if not isinstance(frame, dict):
         raise HTTPException(status_code=400, detail="frame must be an object with a string 't'")
-    _apply_device_frame(_host(), device_id, frame)
+    _apply_device_frame(host, device_id, frame)
     return {"ok": True}

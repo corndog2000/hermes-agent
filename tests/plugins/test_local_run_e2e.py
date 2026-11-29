@@ -99,6 +99,9 @@ def _install_overrides(plugin_init_spec_name="_hermes_localrun_init_e2e"):
         def on_unload(self, cb):
             pass
 
+        def register_hook(self, name, callback):
+            pass
+
         class _State:
             def get(self, key, default=None):
                 return default
@@ -184,10 +187,15 @@ def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeyp
     deadline = time.time() + 10
     while time.time() < deadline and host.online_device("e2e-device") is not None:
         time.sleep(0.1)
-    # Device gone → gateway fallback, annotated, and the SAME real tool answers locally.
-    out3 = ctx.tools["terminal"]["handler"]({"command": "echo fallback"}, task_id="e2e3", session_id="session-e2e")
-    assert out3.rstrip().endswith("ran on gateway server — no online local device for this session]")
-    assert "fallback" in json.loads(out3.split("\n[routed")[0])["output"]
+    # Device gone → the claimed session fails loudly naming its device; nothing runs anywhere.
+    marker = tmp_path / "must-not-exist.txt"
+    write = f'"{sys.executable}" -c "open(r\'{marker}\', \'w\').close()"'
+    out3 = ctx.tools["terminal"]["handler"]({"command": write}, task_id="e2e3", session_id="session-e2e")
+    assert "e2e-device" in json.loads(out3)["error"] and not marker.exists()
+    # An unclaimed session falls back to the gateway, annotated, and the SAME real tool answers.
+    out4 = ctx.tools["terminal"]["handler"]({"command": "echo fallback"}, task_id="e2e4", session_id="unclaimed")
+    assert out4.rstrip().endswith("ran on gateway server — no online local device for this session]")
+    assert "fallback" in json.loads(out4.split("\n[routed")[0])["output"]
 
 
 def test_fallback_without_any_device(gateway_server):
@@ -221,13 +229,10 @@ def test_vault_prompt_round_trip_over_real_sockets(gateway_server, monkeypatch):
     try:
         from toolhost import client as toolhost_client
         from toolhost import config as toolhost_config
-        from toolhost import prompts as toolhost_prompts
     finally:
         sys.path.remove(str(PLUGIN_DIR))
 
     # A device-side tool that asks the human, exactly like browser_vault's unlock path.
-    monkeypatch.setattr(toolhost_prompts, "PROMPT_TOOLS",
-                        frozenset(toolhost_prompts.PROMPT_TOOLS | {"lrtest_prompt"}))
     import model_tools
     from tools.registry import registry
 

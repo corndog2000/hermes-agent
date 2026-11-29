@@ -5,11 +5,13 @@ the module-namespace lock, so any heavy import inside ``register()`` deadlocks u
 ``plugins.load_timeout_seconds`` (default 10 s) and *every* registration is then ignored —
 the gateway would run with plain built-in tools and no error. Runs the real
 ``discover_plugins()`` in a subprocess (fresh interpreter: sys.modules and the import lock
-can't be reset in-process) and asserts both load orders:
+can't be reset in-process) and asserts every load order ends with all 12 overrides:
 
-* warm  — ``model_tools`` imported before discovery → overrides land synchronously.
-* cold  — nothing imported → ``register()`` returns instantly and a bootstrap thread
-          installs the overrides shortly after.
+* warm    — ``model_tools`` imported before discovery → overrides land at load.
+* cold    — nothing imported → ``register()`` returns instantly; the first session start
+            (the agent loop has imported the built-ins by then) installs them.
+* partial — only the file tools registered at discovery → those are overridden at load and
+            the session start fills in the rest instead of leaving them on the gateway.
 """
 from __future__ import annotations
 
@@ -23,40 +25,34 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 SCRIPT = textwrap.dedent("""
-    import os, sys, time
+    import sys, time
     sys.path.insert(0, {root!r})
-    if {warm!r}:
-        import model_tools  # noqa: F401
+    mode = {mode!r}
+    if mode == "warm":
+        import model_tools
+    elif mode == "partial":
+        import tools.registry, tools.file_tools
 
-    from hermes_cli.plugins import discover_plugins
+    from hermes_cli.plugins import discover_plugins, invoke_hook
     t0 = time.perf_counter()
     discover_plugins(force=True)
     load_secs = time.perf_counter() - t0
 
+    import model_tools  # what the agent loop imports before a session starts
+    invoke_hook("on_session_start", session_id="load-test", model="m", platform="cli")
+
     import tools.registry as tr
-    def owners():
-        out = {{}}
-        for name in ("terminal", "process_manage", "read_file", "write_file", "patch",
-                     "search_files", "execute_code", "browser_exec", "computer_use",
-                     "browser_dialog", "browser_vault", "browser_cdp"):
-            entry = tr.registry.get_entry(name)
-            out[name] = (entry.handler.__module__ or "") if entry else ""
-        return out
-
-    deadline = time.time() + 20
-    owners_map = owners()
-    while time.time() < deadline and not any("local_run" in m for m in owners_map.values()):
-        time.sleep(0.2)
-        owners_map = owners()
-
-    overridden = [n for n, m in owners_map.items() if "local_run" in m]
+    names = ("terminal", "process_manage", "read_file", "write_file", "patch", "search_files",
+             "execute_code", "browser_exec", "computer_use", "browser_dialog", "browser_vault", "browser_cdp")
+    owners = {{n: getattr(tr.registry.get_entry(n), "handler", None) for n in names}}
+    overridden = [n for n, h in owners.items() if h is not None and "local_run" in (h.__module__ or "")]
     print(f"RESULT load_secs={{load_secs:.1f}} overridden={{len(overridden)}}")
     assert load_secs < 9, f"plugin load hit the loader deadline: {{load_secs:.1f}}s"
-    assert len(overridden) == 12, f"only {{len(overridden)}} overrides installed: {{owners_map}}"
+    assert len(overridden) == len(names), f"only {{overridden}} overridden"
 """)
 
 
-def _run(tmp_path: Path, warm: bool) -> str:
+def _run(tmp_path: Path, mode: str) -> str:
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.yaml").write_text(
@@ -71,7 +67,7 @@ def _run(tmp_path: Path, warm: bool) -> str:
         encoding="utf-8",
     )
     proc = subprocess.run(
-        [sys.executable, "-c", SCRIPT.format(root=str(ROOT), warm=warm)],
+        [sys.executable, "-c", SCRIPT.format(root=str(ROOT), mode=mode)],
         capture_output=True, text=True, timeout=180,
         env={**__import__("os").environ, "HERMES_HOME": str(home)},
         cwd=str(ROOT),
@@ -81,9 +77,9 @@ def _run(tmp_path: Path, warm: bool) -> str:
     return proc.stdout + proc.stderr
 
 
-@pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold"])
-def test_plugin_loads_and_overrides_under_real_manager(tmp_path, warm):
-    output = _run(tmp_path, warm)
+@pytest.mark.parametrize("mode", ["warm", "cold", "partial"])
+def test_plugin_loads_and_overrides_under_real_manager(tmp_path, mode):
+    output = _run(tmp_path, mode)
     assert "load timed out" not in output, "loader reported a timeout"
     line = next(l for l in output.splitlines() if l.startswith("RESULT"))
     assert "overridden=12" in line, output

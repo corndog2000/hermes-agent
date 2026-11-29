@@ -21,6 +21,12 @@ logger = logging.getLogger("toolhost")
 
 DEVICE_ID_FILE = "device_id"
 
+# Launch inputs that carry credentials: the plugin token, the remote session's
+# Authorization header, and the single-use ``?ticket=`` in the URL. Read once,
+# then removed from os.environ: every terminal/execute_code/background child
+# inherits this process's environment, and the model can print it.
+SECRET_ENV_KEYS = ("LOCALRUN_TOKEN", "LOCALRUN_WS_HEADERS", "LOCALRUN_WS_URL")
+
 
 def default_state_dir() -> Path:
     """``<HERMES_HOME>/local-run/`` — resolved at call time so each served profile
@@ -57,8 +63,8 @@ def _load_or_create_device_id(directory: Path) -> str:
 
 @dataclass
 class HostConfig:
-    ws_url: str
-    token: str
+    ws_url: str = field(repr=False)
+    token: str = field(repr=False)
     device_id: str
     device_name: str
     state_dir: Path = field(default_factory=default_state_dir)
@@ -66,7 +72,7 @@ class HostConfig:
     # (LOCALRUN_WS_HEADERS, JSON object). A reverse proxy in front of the
     # gateway challenges every WS upgrade, so the child rides the same session
     # headers as the app's own gateway socket.
-    ws_headers: dict[str, str] = field(default_factory=dict)
+    ws_headers: dict[str, str] = field(default_factory=dict, repr=False)
     # LOCALRUN_TRANSPORT: "ws" | "poll" | "auto" (default). "auto" dials WS and,
     # when the upgrade is refused (a proxy that blocks WS), switches to the
     # plan §2 HTTPS long-poll fallback on its own.
@@ -97,10 +103,6 @@ class HostConfig:
             transport=transport,
         )
 
-    @property
-    def log_path(self) -> Path:
-        return self.state_dir / "toolhost.log"
-
 
 def _parse_ws_headers(raw: str) -> dict[str, str]:
     """JSON object of header name → value. Malformed input is never fatal:
@@ -130,11 +132,24 @@ def from_env(environ: Optional[dict] = None) -> HostConfig:
     return HostConfig.from_env(environ)
 
 
+def scrub_secret_env(environ: Optional[dict] = None) -> None:
+    """Remove :data:`SECRET_ENV_KEYS` from *environ* (default ``os.environ``)."""
+    env = os.environ if environ is None else environ
+    for key in SECRET_ENV_KEYS:
+        env.pop(key, None)
+
+
+def redact_url(url: str) -> str:
+    """*url* without its query: a ``?ticket=`` is a live single-use credential until spent."""
+    base, sep, _query = url.partition("?")
+    return base + ("?<redacted>" if sep else "")
+
+
 def log_config(config: HostConfig) -> None:
-    """Log the resolved identity to stderr (the token is a secret: never logged)."""
+    """Log the resolved identity to stderr (credentials are never logged)."""
     print(
         f"toolhost: device_id={config.device_id} name={config.device_name!r} "
-        f"url={config.ws_url} token={'set' if config.token else 'unset'} "
+        f"url={redact_url(config.ws_url)} token={'set' if config.token else 'unset'} "
         f"state_dir={config.state_dir}",
         file=sys.stderr, flush=True,
     )

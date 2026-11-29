@@ -22,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,8 +75,20 @@ def env(tmp_path_factory):
 
     app = FastAPI()
     app.include_router(api.router)
+
+    async def profile_scoped(scope, receive, send):
+        """The dashboard binds each plugin request to its profile; the per-test HERMES_HOME the
+        suite's conftest sets must not move this module-wide gateway to another profile."""
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        token = set_hermes_home_override(str(home))
+        try:
+            await app(scope, receive, send)
+        finally:
+            reset_hermes_home_override(token)
+
     port = _free_port()
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="off"))
+    server = uvicorn.Server(uvicorn.Config(profile_scoped, host="127.0.0.1", port=port,
+                                           log_level="warning", lifespan="off"))
     threading.Thread(target=server.run, daemon=True).start()
     deadline = time.time() + 15
     while not server.started and time.time() < deadline:
@@ -101,6 +114,9 @@ def env(tmp_path_factory):
             pass
 
         def on_unload(self, cb):
+            pass
+
+        def register_hook(self, name, callback):
             pass
 
         class _State:
@@ -137,10 +153,31 @@ def env(tmp_path_factory):
 
     client_a = make_client("parity-a")
 
+    stop_pane = threading.Event()
+
+    def approve_consents():
+        """The Desktop user clicking Allow: routed dangerous commands (``python -c`` here) wait
+        on a consent prompt in the pane, and this suite runs them on purpose."""
+        while not stop_pane.wait(0.1):
+            for row in host.prompts():
+                if row["kind"] != "consent":
+                    continue
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/prompts/answer", method="POST",
+                    data=json.dumps({"prompt_id": row["prompt_id"], "value": True}).encode(),
+                    headers={"Content-Type": "application/json"})
+                try:
+                    urllib.request.urlopen(req, timeout=10).close()
+                except urllib.error.HTTPError:
+                    pass  # already answered, expired or the device left: nothing to approve
+
+    threading.Thread(target=approve_consents, daemon=True).start()
+
     e = SimpleNamespace(host=host, api=api, ctx=ctx, port=port, home=home,
                         client_a=client_a, make_client=make_client)
     yield e
 
+    stop_pane.set()
     client_a.stop()
     server.should_exit = True
     os.environ.clear()
@@ -276,10 +313,10 @@ def test_vault_prompt_round_trips_over_the_wire(env):
         deadline = time.time() + 10
         pending = []
         while time.time() < deadline and not pending:
-            pending = http(env, "/prompts").get("prompts", [])
+            pending = [p for p in http(env, "/prompts").get("prompts", []) if p["kind"] == "secret"]
             time.sleep(0.1)
         assert pending, "prompt_request never surfaced at the gateway"
-        prompt_id = pending[0]["prompt_id"] if "prompt_id" in pending[0] else pending[0]["id"]
+        prompt_id = pending[0]["prompt_id"]
         http(env, "/prompts/answer", {"prompt_id": prompt_id, "value": "master-password"})
         deadline = time.time() + 10
         while time.time() < deadline and not got:
@@ -392,7 +429,9 @@ def test_claim_switch_moves_execution_to_the_new_device(env):
         env.host.claim(session, None)
 
 
-def test_device_offline_falls_back_for_claimed_session(env):
+def test_device_offline_fails_loud_for_claimed_session(env):
+    """A claimed session whose device dropped gets an error naming that device; the command
+    runs neither on the gateway nor on the still-online parity-a (last-used affinity)."""
     session = "s-offline"
     client_b = env.make_client("parity-off")
     claim(env, session, "parity-off")
@@ -401,10 +440,12 @@ def test_device_offline_falls_back_for_claimed_session(env):
     while time.time() < deadline and env.host.online_device("parity-off") is not None:
         time.sleep(0.2)
     assert env.host.online_device("parity-off") is None
-    env.host._last_used = None  # claimed device is gone; no affinity may rescue the call
+    marker = env.home / "parity" / "after-drop.txt"
+    marker.parent.mkdir(exist_ok=True)
     try:
-        out = route(env, "terminal", {"command": "echo after-drop"}, session)
-        assert "after-drop" in out and "[routed: ran on gateway server" in out
+        out = route(env, "terminal", {"command": _py(f"open(r'{marker}','w').close()")}, session)
+        assert "parity-off" in json.loads(out)["error"]
+        assert not marker.exists()
     finally:
         env.host.claim(session, None)
 

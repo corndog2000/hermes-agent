@@ -1,11 +1,13 @@
 name: local-run
 version: 2.0.0
-description: "Execute agent tools on a paired laptop instead of the gateway machine. Overrides terminal/process, file, code-execution, browser and computer-use built-ins and RPCs them over a dial-out WebSocket to a headless Hermes ToolHost (the Hermes Desktop app supervises it). Sessions with no online claimed device fall back to gateway execution, annotated — a phone chat never hard-fails. v1-compatible shared-bearer auth until device keys land (P7)."
+description: "Execute agent tools on a paired laptop instead of the gateway machine. Overrides terminal/process, file, code-execution, browser and computer-use built-ins and RPCs them over a dial-out WebSocket (or HTTPS long-poll) to a headless Hermes ToolHost (the Hermes Desktop app supervises it). A session claimed to a device runs there or fails loudly; unclaimed sessions with no online device fall back to gateway execution, annotated. Devices authenticate with a shared bearer token or the dashboard's own credential."
 author: "@joesc (fork), NousResearch (plugin API)"
 kind: standalone
 api: api.py
 capabilities:
   - tools.override
+provides_hooks:
+  - on_session_start
 provides_tools:
   - terminal
   - process_manage

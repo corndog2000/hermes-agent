@@ -9,7 +9,6 @@ the classic reconnect loop.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -21,13 +20,14 @@ PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "local-run"
 
 @pytest.fixture()
 def toolhost(monkeypatch):
-    # Both clients build a ToolDispatcher in __init__ → disable_plugin_loading()
-    # sets HERMES_SAFE_MODE process-wide; keep it out of later test files.
-    monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
+        from tools.process_registry import process_registry
         from toolhost import client as client_mod
         from toolhost import poll_client as poll_mod
+
+        # main() adopts checkpointed processes into the process-wide registry; not in tests.
+        monkeypatch.setattr(process_registry, "recover_from_checkpoint", lambda: 0)
         yield client_mod, poll_mod
     finally:
         sys.path.remove(str(PLUGIN_DIR))
@@ -74,13 +74,14 @@ class _FakeHTTP:
 class _StubDispatcher:
     def __init__(self):
         self.frames: list[dict] = []
+        self.cancelled: list[str] = []
 
-    def run(self, frame, send_chunk=None, gate=None):
+    def submit(self, frame, send_chunk=None, gate=None):
         self.frames.append(frame)
-        return {"t": "result", "id": frame.get("id"), "ok": True, "payload": "ran"}
+        return lambda: {"t": "result", "id": frame.get("id"), "ok": True, "payload": "ran"}
 
     def cancel(self, call_id):
-        pass
+        self.cancelled.append(call_id)
 
     def shutdown(self, wait=False):
         pass
@@ -178,6 +179,7 @@ def test_poll_prompt_answer_and_cancel_are_handled(toolhost, config):
     client.run_forever()
     assert answered == [("pr-1", "hunter2")]
     assert dispatcher.frames == [{"t": "call"}]
+    assert dispatcher.cancelled == ["c-9"]
 
 
 # ---- WS client ticket lifecycle ----------------------------------------
@@ -192,7 +194,7 @@ def test_ticketed_session_failure_exits_immediately(toolhost, config):
         raise ConnectionError("socket died")
 
     client._session = failing_session
-    with pytest.raises(client_mod.AuthRejected):
+    with pytest.raises(client_mod.TicketSpent):
         client.run_forever()
     assert len(dials) == 1  # no in-process retry with a spent ticket
 
@@ -206,7 +208,7 @@ def test_ticketed_clean_session_end_also_exits(toolhost, config):
         dials.append(1)  # server closed the socket: _session returns normally
 
     client._session = ended_session
-    with pytest.raises(client_mod.AuthRejected):
+    with pytest.raises(client_mod.TicketSpent):
         client.run_forever()
     assert len(dials) == 1
 
@@ -231,18 +233,17 @@ def test_unticketed_url_keeps_reconnect_loop(toolhost, tmp_path):
     assert len(dials) == 2
 
 
-def test_main_auto_falls_back_to_poll_when_ws_refused(toolhost, tmp_path, monkeypatch, capsys):
-    """The proxy-refuses-WS scenario: exit 75 from the WS dial must retry over
+def test_main_auto_falls_back_to_poll_when_ws_refused(toolhost, monkeypatch, capsys):
+    """The proxy-refuses-WS scenario: an HTTP refusal of the WS upgrade must retry over
     long-poll in the same spawn instead of waiting for a supervisor respawn."""
     client_mod, poll_mod = toolhost
     from toolhost import __main__ as toolhost_main
 
     monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws?ticket=t")
     monkeypatch.delenv("LOCALRUN_TRANSPORT", raising=False)  # default "auto"
-    monkeypatch.setenv("HERMES_SAFE_MODE", "")
     monkeypatch.setattr(
         client_mod.ToolhostClient, "run_forever",
-        lambda self: (_ for _ in ()).throw(client_mod.AuthRejected("HTTP 403")),
+        lambda self: (_ for _ in ()).throw(client_mod.HandshakeRefused("HTTP 403")),
     )
     monkeypatch.setattr(poll_mod.PollClient, "run_forever", lambda self: None)
 
@@ -251,16 +252,35 @@ def test_main_auto_falls_back_to_poll_when_ws_refused(toolhost, tmp_path, monkey
     assert "HTTP 403" in err and "falling back to HTTPS long-poll" in err
 
 
-def test_main_auto_exit75_when_poll_also_refused(toolhost, tmp_path, monkeypatch, capsys):
+def test_main_auto_spent_ticket_respawns_on_ws(toolhost, monkeypatch, capsys):
+    """A working WS session that dropped is not a refused upgrade: exit 75 for a fresh
+    ticket, never a permanent switch to long-poll."""
     client_mod, poll_mod = toolhost
     from toolhost import __main__ as toolhost_main
 
     monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws?ticket=t")
     monkeypatch.delenv("LOCALRUN_TRANSPORT", raising=False)
-    monkeypatch.setenv("HERMES_SAFE_MODE", "")
     monkeypatch.setattr(
         client_mod.ToolhostClient, "run_forever",
-        lambda self: (_ for _ in ()).throw(client_mod.AuthRejected("HTTP 403")),
+        lambda self: (_ for _ in ()).throw(client_mod.TicketSpent("ticketed session ended")),
+    )
+    built = []
+    monkeypatch.setattr(poll_mod, "PollClient", lambda *a, **k: built.append(1))
+
+    assert toolhost_main.main([]) == 75
+    assert not built
+    assert "falling back" not in capsys.readouterr().err
+
+
+def test_main_auto_exit75_when_poll_also_refused(toolhost, monkeypatch, capsys):
+    client_mod, poll_mod = toolhost
+    from toolhost import __main__ as toolhost_main
+
+    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws?ticket=t")
+    monkeypatch.delenv("LOCALRUN_TRANSPORT", raising=False)
+    monkeypatch.setattr(
+        client_mod.ToolhostClient, "run_forever",
+        lambda self: (_ for _ in ()).throw(client_mod.HandshakeRefused("HTTP 403")),
     )
     monkeypatch.setattr(
         poll_mod.PollClient, "run_forever",
@@ -272,7 +292,7 @@ def test_main_auto_exit75_when_poll_also_refused(toolhost, tmp_path, monkeypatch
     assert "HTTP 401" in err
 
 
-def test_main_explicit_ws_transport_does_not_fall_back(toolhost, tmp_path, monkeypatch, capsys):
+def test_main_explicit_ws_transport_does_not_fall_back(toolhost, monkeypatch, capsys):
     """LOCALRUN_TRANSPORT=ws is an operator override: a refusal exits 75 for the
     supervisor without silently switching transports."""
     client_mod, poll_mod = toolhost
@@ -280,10 +300,9 @@ def test_main_explicit_ws_transport_does_not_fall_back(toolhost, tmp_path, monke
 
     monkeypatch.setenv("LOCALRUN_WS_URL", "wss://gw.example/api/plugins/local-run/ws")
     monkeypatch.setenv("LOCALRUN_TRANSPORT", "ws")
-    monkeypatch.setenv("HERMES_SAFE_MODE", "")
     monkeypatch.setattr(
         client_mod.ToolhostClient, "run_forever",
-        lambda self: (_ for _ in ()).throw(client_mod.AuthRejected("HTTP 403")),
+        lambda self: (_ for _ in ()).throw(client_mod.HandshakeRefused("HTTP 403")),
     )
     built = []
     monkeypatch.setattr(poll_mod, "PollClient",

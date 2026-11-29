@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -42,7 +43,7 @@ def _status(**over):
 @pytest.fixture()
 def inject(cu, monkeypatch):
     """Patch the lazily-imported probes; return a helper that (re)sets the status payload."""
-    def _set_status(payload, *, platform="win32", wayland=None, display=None, opt_in=False):
+    def _set_status(payload, *, opt_in=False):
         mod = types.ModuleType("tools.computer_use.permissions")
         mod.computer_use_status = lambda: dict(payload)
         pkg_tools = types.ModuleType("tools"); pkg_tools.__path__ = []
@@ -53,19 +54,12 @@ def inject(cu, monkeypatch):
         cfg = types.ModuleType("hermes_cli.config")
         cfg.load_config = lambda: {"computer_use": {"native_wayland": opt_in}}
         monkeypatch.setitem(sys.modules, "hermes_cli.config", cfg)
-        env = {"HOME": "/root"}
-        if wayland:
-            env["WAYLAND_DISPLAY"] = wayland
-        if display:
-            env["DISPLAY"] = display
-        monkeypatch.setattr(cu.os, "environ", env)
-        monkeypatch.setattr(cu.sys, "platform", platform)
     return _set_status
 
 
 def test_check_report_ready_machine_has_no_missing_no_warning(cu, inject):
     inject(_status())
-    report = cu.check_report()
+    report = cu.check_report("win32", {})
     assert report["ready"] is True and report["missing"] == [] and report["warnings"] == []
     assert report["installed"] is True and report["backend"] == "cua"
     assert report["estimated_bytes"] == cu.CUA_DRIVER_ESTIMATE_BYTES
@@ -73,26 +67,30 @@ def test_check_report_ready_machine_has_no_missing_no_warning(cu, inject):
 
 def test_check_report_missing_binary_lists_cua_driver(cu, inject):
     inject(_status(installed=False, version=None, ready=None))
-    report = cu.check_report()
+    report = cu.check_report("win32", {})
     assert report["missing"] == ["cua-driver"] and report["can_grant"] is False
 
 
 def test_wayland_without_opt_in_warns_and_opt_in_silences_it(cu, inject):
-    inject(_status(platform_supported=True), platform="linux", wayland="wayland-1")
-    assert cu.check_report()["warnings"] == [cu.WARN_WAYLAND]
-    assert cu.check_report()["display_server"] == "wayland"
-    inject(_status(), platform="linux", wayland="wayland-1", opt_in=True)
-    assert cu.check_report()["warnings"] == [] and cu.check_report()["native_wayland"] is True
-    inject(_status(), platform="linux", display=":0")
-    assert cu.check_report()["display_server"] == "x11" and cu.check_report()["warnings"] == []
+    wayland = {"WAYLAND_DISPLAY": "wayland-1"}
+    inject(_status(platform="linux", platform_supported=True))
+    report = cu.check_report("linux", wayland)
+    assert report["warnings"] == [cu.WARN_WAYLAND] and report["display_server"] == "wayland"
+    inject(_status(platform="linux"), opt_in=True)
+    report = cu.check_report("linux", wayland)
+    assert report["warnings"] == [] and report["native_wayland"] is True
+    inject(_status(platform="linux"))
+    report = cu.check_report("linux", {"DISPLAY": ":0"})
+    assert report["display_server"] == "x11" and report["warnings"] == []
+    assert cu.check_report("darwin", wayland)["display_server"] is None  # Linux-only concept
 
 
 def test_can_grant_requires_macos_and_installed(cu, inject):
     inject(_status(platform="darwin", can_grant=True, accessibility=False, screen_recording=False, ready=False))
-    report = cu.check_report()
+    report = cu.check_report("darwin", {})
     assert report["can_grant"] is True and report["ready"] is False
     inject(_status(platform="darwin", can_grant=True, installed=False))
-    assert cu.check_report()["can_grant"] is False  # nothing to grant against
+    assert cu.check_report("darwin", {})["can_grant"] is False  # nothing to grant against
 
 
 def test_status_import_failure_degrades_to_unsupported(cu, monkeypatch):
@@ -162,27 +160,53 @@ def test_install_reports_error_when_pm_fails(cu, inject, monkeypatch):
 def test_grant_exit_codes_off_macos_and_without_binary(cu, inject, monkeypatch):
     inject(_status())
     events = _capture_events(monkeypatch, cu)
-    assert cu.grant() == 64 and events[-1]["event"] == "error"  # win32 fixture
-    inject(_status(can_grant=True), platform="darwin")
+    assert cu.grant("win32") == 64 and events[-1]["event"] == "error"
+    inject(_status(can_grant=True))
     monkeypatch.setattr(cu, "_resolve_binary", lambda: None)
-    assert cu.grant() == 2
+    assert cu.grant("darwin") == 2
 
 
 def test_grant_streams_driver_lines_and_refreshes_report(cu, inject, monkeypatch):
-    inject(_status(can_grant=True), platform="darwin")
+    inject(_status(platform="darwin", can_grant=True))
     class FakePopen:
         def __init__(self, cmd, **kw):
             self.stdout = iter(["Open System Settings...\n", "granted\n"])
             self.returncode = 0
         def wait(self, timeout=None):
             return self.returncode
+        def kill(self):
+            pass
     monkeypatch.setattr(cu.subprocess, "Popen", FakePopen)
     monkeypatch.setattr(cu, "_resolve_binary", lambda: "/pm/cua-driver")
     events = _capture_events(monkeypatch, cu)
-    assert cu.grant() == 0
+    assert cu.grant("darwin") == 0
     lines = [e for e in events if e["event"] == "grant_line"]
     assert [e["line"] for e in lines] == ["Open System Settings...", "granted"]
     assert events[-1]["event"] == "report" and events[-1]["can_grant"] is True
+
+
+def test_grant_deadline_kills_a_driver_that_keeps_its_output_open(cu, inject, monkeypatch):
+    """A hung grant must end: the deadline has to fire while the output loop is blocked."""
+    inject(_status(platform="darwin", can_grant=True))
+    killed = threading.Event()
+
+    class HungPopen:
+        def __init__(self, cmd, **kw):
+            self.stdout = self._lines()
+        def _lines(self):
+            yield "Waiting for the user...\n"
+            killed.wait(10)  # the driver holds stdout open until it dies
+        def wait(self, timeout=None):
+            return -9
+        def kill(self):
+            killed.set()
+    monkeypatch.setattr(cu.subprocess, "Popen", HungPopen)
+    monkeypatch.setattr(cu, "_resolve_binary", lambda: "/pm/cua-driver")
+    monkeypatch.setattr(cu, "GRANT_TIMEOUT_SECS", 0.2)
+    events = _capture_events(monkeypatch, cu)
+    assert cu.grant("darwin") == 2
+    assert killed.is_set()
+    assert events[-1]["event"] == "error" and "timed out" in events[-1]["error"]
 
 
 def test_run_unknown_command_is_two(cu, capsys):

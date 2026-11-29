@@ -131,11 +131,18 @@ def test_poll_frame_rejects_unknown_device_and_bad_body(client):
 
 
 def test_poll_device_goes_stale_without_polling(client):
+    """A poller that dies mid-call settles its waiting calls at the next liveness check
+    instead of parking the tool thread for the whole tool timeout."""
+    from concurrent.futures import Future
+
     tc, host, api = client
     tc.post("/poll/hello", json={"hello": HELLO}, headers=AUTH)
+    in_flight: Future = Future()
+    assert host.register_pending("c-stale", "dev-p", in_flight)
     host_module = sys.modules["_hermes_localrun_host"]
     host.get_device("dev-p").last_seen = time.time() - (host_module.POLL_STALE_SECS + 5)
     assert tc.get("/devices").json()["devices"][0]["online"] is False
+    assert "stopped polling" in in_flight.result(timeout=1)["error"]
     assert host.route_device("session-1") is None
     api._load_pinned("protocol")
     bus = api._load_pinned("bus")

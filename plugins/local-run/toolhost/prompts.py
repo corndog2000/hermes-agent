@@ -1,27 +1,28 @@
-"""Vault/approval prompts answered on the user's Desktop pane, over the WS channel.
+"""Vault and approval prompts answered on the user's Desktop pane, over the device channel.
 
-The browser-vault tools ask their surface three questions through per-thread TLS
-callbacks (``agent.vault_backends.unlock``) and one through the approval-callback
-slot (``tools.terminal_tool.set_approval_callback`` → payment-card consent). On a
-gateway those callbacks belong to the CLI/TUI; in a ToolHost the human is looking at
-the Desktop pane, not this headless process. So the bridge installs callbacks that
-turn each question into an ``event`` frame (``kind: "prompt_request"``), waits for the
-gateway's ``prompt_answer`` frame, and hands the answer back through the same callback
-contract.
+The ToolHost is headless: the human for every call it runs is looking at the Desktop,
+not this process. Tools ask their surface through per-thread slots: three browser-vault
+callbacks (``agent.vault_backends.unlock``) and the approval callback
+(``tools.terminal_tool.set_approval_callback``). That one covers dangerous terminal and
+execute_code commands, computer_use actions and payment-card consent. The bridge binds
+all four around each call and turns each question into an ``event`` frame
+(``kind: "prompt_request"``). It waits for the gateway's ``prompt_answer`` frame and
+hands the answer back through the same callback contract.
 
 Answer shapes per prompt kind (the pane renders one form per kind):
-  secret      {title, detail}                 -> str master password ("" = declined)
-  text        {title, detail, placeholder}    -> str one-time code ("" = declined)
-  save_login  {origin, label}                 -> {identifier, password} | null
-  consent     {title, message, description}   -> bool (card-fill approval)
+  secret      {title, detail}                  -> str master password ("" = declined)
+  text        {title, detail, placeholder}     -> str one-time code ("" = declined)
+  save_login  {title, detail, origin, label}   -> {identifier, password} | null
+  consent     {title, description, command}    -> bool (approve this one operation)
 
-Every wait is bounded (DEFAULT_TIMEOUT_SECS): a pane that never answers fails the
-prompt closed exactly like the headless-session refusals the tools already have.
+Every wait is bounded (DEFAULT_TIMEOUT_SECS) and fails closed: no answer, a dropped
+connection, or a withdrawn call all mean "declined".
 """
 from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import Future as ThreadFuture
 from typing import Any, Callable, Optional
@@ -30,19 +31,17 @@ logger = logging.getLogger("toolhost")
 
 DEFAULT_TIMEOUT_SECS = 180.0
 MAX_TIMEOUT_SECS = 300.0
-
-# Tools whose handlers may ask the human something; the bridge's TLS callbacks are
-# installed around their invocation only (terminal's dangerous-command approvals
-# keep their existing device-local semantics until P7 routes them here too).
-PROMPT_TOOLS = frozenset({"browser_exec", "browser_vault", "browser_cdp", "browser_dialog"})
+# How often a parked prompt re-checks whether its call was withdrawn (gateway cancel).
+_INTERRUPT_POLL_SECS = 0.5
+_CONSENT_TITLE = "Approve this action on your computer?"
 
 
 class PromptBridge:
     """Turns surface callbacks into prompt_request/prompt_answer frame round-trips.
 
-    ``send(frame)`` is the client's thread-safe frame sender (raises when the socket
-    is down — an unanswered prompt then fails closed). ``answer()`` is called from the
-    client's recv loop with the gateway's ``prompt_answer`` frame fields.
+    ``send(frame)`` is the client's thread-safe frame sender (raises when the frame
+    cannot be delivered, and an unanswered prompt then fails closed). ``answer()`` is
+    called from the client's recv loop with the gateway's ``prompt_answer`` frame fields.
     """
 
     def __init__(self, send: Callable[[dict], None], timeout_secs: float = DEFAULT_TIMEOUT_SECS):
@@ -96,21 +95,30 @@ class PromptBridge:
             logger.info("prompt %s (%s) not delivered: %s", prompt_id, kind, exc, exc_info=True)
             return None
         try:
-            return future.result(timeout=timeout)
-        except TimeoutError:
-            logger.info("prompt %s (%s) went unanswered after %gs", prompt_id, kind, timeout)
-            return None
+            return self._wait(prompt_id, kind, future, timeout)
         finally:
             with self._lock:
                 self._waiting.pop(prompt_id, None)
 
+    @staticmethod
+    def _wait(prompt_id: str, kind: str, future: ThreadFuture, timeout: float) -> Any:
+        from tools.interrupt import is_interrupted
+
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                return future.result(timeout=min(remaining, _INTERRUPT_POLL_SECS))
+            except TimeoutError:
+                if is_interrupted():  # the gateway withdrew this call: nobody is waiting for the answer
+                    logger.info("prompt %s (%s) withdrawn with its call", prompt_id, kind)
+                    return None
+        logger.info("prompt %s (%s) went unanswered after %gs", prompt_id, kind, timeout)
+        return None
+
     # ---- callback installation (worker thread) ----------------------------
 
-    def gated(self, tool_name: str, invoke: Callable[[], Any]) -> Any:
-        """Run ``invoke`` with this bridge installed as the thread's prompt surface
-        (browser tools only); always restores the thread's prior callbacks."""
-        if tool_name not in PROMPT_TOOLS:
-            return invoke()
+    def gated(self, invoke: Callable[[], Any]) -> Any:
+        """Run ``invoke`` with this bridge as the calling thread's human surface; always restores."""
         restore = self.install()
         try:
             return invoke()
@@ -118,9 +126,10 @@ class PromptBridge:
             restore()
 
     def install(self) -> Callable[[], None]:
-        """Bind the four prompt slots on the calling thread; returns the restore callable."""
+        """Bind the prompt slots on the calling thread; returns the restore callable."""
         from agent.vault_backends import unlock as vault_unlock
-        from tools.terminal_tool import _get_approval_callback, set_approval_callback
+        from tools.approval_context import reset_hermes_interactive_context, set_hermes_interactive_context
+        from tools.terminal_tool import set_approval_callback
 
         bridge = self
 
@@ -154,23 +163,34 @@ class PromptBridge:
                 return {"identifier": str(value.get("identifier") or ""), "password": value["password"]}
             return None
 
-        def _consent(command: str, description: str, **_kwargs) -> str:
+        def _consent(command: str, description: str, **kwargs: Any) -> str:
             value = bridge.ask("consent", {
-                "title": command, "message": command, "description": description,
+                "title": kwargs.get("title") or _CONSENT_TITLE,
+                "description": description, "command": command,
             })
+            if value is None:
+                # Unanswered, undeliverable or withdrawn: fail closed without reporting a user denial.
+                return "timeout"
+            # One operation only: the pane offers approve/deny, never a session or permanent grant.
             return "once" if value is True else "deny"
 
         previous = (vault_unlock.get_unlock_prompt_callback(), vault_unlock.get_code_prompt_callback(),
-                    vault_unlock.get_save_login_prompt_callback(), _get_approval_callback())
+                    vault_unlock.get_save_login_prompt_callback())
         vault_unlock.set_unlock_prompt_callback(_unlock)
         vault_unlock.set_code_prompt_callback(_code)
         vault_unlock.set_save_login_prompt_callback(_save_login)
         set_approval_callback(_consent)
+        # The pane is this call's human. Marking the call interactive makes tools.approval's
+        # gate ask the approval callback above. Otherwise, with no human present, it
+        # auto-approves dangerous commands and blocks fail-closed tools such as computer_use.
+        interactive = set_hermes_interactive_context(True)
 
         def _restore() -> None:
+            reset_hermes_interactive_context(interactive)
+            # The dispatcher's own pool threads never carry another approval callback.
+            set_approval_callback(None)
             vault_unlock.set_unlock_prompt_callback(previous[0])
             vault_unlock.set_code_prompt_callback(previous[1])
             vault_unlock.set_save_login_prompt_callback(previous[2])
-            set_approval_callback(previous[3])
 
         return _restore

@@ -1,10 +1,10 @@
 """Persistent dial-out WebSocket client: gateway ``call`` frames → local registry.
 
 The device never listens; it dials the gateway (``LOCALRUN_WS_URL``), registers
-with ``hello``, then serves ``call`` / ``cancel`` / ``ping`` frames until the
-socket dies, and reconnects with capped exponential backoff. All frames go
-through ``_codec`` (the shared ``protocol.py``), so both peers validate the
-same envelope.
+with ``hello``, then serves ``call`` / ``cancel`` / ``prompt_answer`` / ``ping``
+frames until the socket dies, and reconnects with capped exponential backoff.
+All frames go through ``_codec`` (the shared ``protocol.py``), so both peers
+validate the same envelope.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from ._codec import (
     MAX_FRAME_BYTES, FrameError, build_chunk, build_hello, decode_frame,
     encode_frame, frame_from_gateway,
 )
-from .config import HostConfig
+from .config import HostConfig, redact_url
 from .dispatch import ToolDispatcher
 from .process_relay import ProcessNotificationRelay, live_process_ids
 from .prompts import PromptBridge
@@ -49,7 +49,17 @@ AUTH_EXIT_CODE = 75
 
 
 class AuthRejected(RuntimeError):
-    """The gateway refused the handshake on authentication grounds."""
+    """This spawn's credential can never work again: exit for a supervisor respawn."""
+
+
+class HandshakeRefused(AuthRejected):
+    """The gateway (or a proxy in front of it) answered the WS upgrade with an HTTP refusal.
+    Under ``LOCALRUN_TRANSPORT=auto`` this is the one failure that switches to long-poll."""
+
+
+class TicketSpent(AuthRejected):
+    """A ticketed session ended or failed after its single-use ticket was presented; only a
+    respawn (fresh ticket) can reconnect. The WS transport itself worked."""
 
 
 def next_backoff(attempt: int, rng: Callable[[], float] = random.random) -> float:
@@ -164,8 +174,8 @@ class ToolhostClient:
                 await self._session()
                 attempt = 0
                 if ticketed and not self._stopping:
-                    raise AuthRejected("ticketed session ended; the ticket is spent — "
-                                       "respawn needs a freshly minted one")
+                    raise TicketSpent("ticketed session ended; the ticket is spent — "
+                                      "respawn needs a freshly minted one")
             except asyncio.CancelledError:
                 raise
             except AuthRejected:
@@ -175,8 +185,8 @@ class ToolhostClient:
                     break
                 logger.warning("connection ended: %s: %s", type(exc).__name__, exc, exc_info=True)
                 if ticketed:
-                    raise AuthRejected(f"ticketed connection failed ({type(exc).__name__}); "
-                                       "the ticket is spent — respawn needs a fresh one") from exc
+                    raise TicketSpent(f"ticketed connection failed ({type(exc).__name__}); "
+                                      "the ticket is spent — respawn needs a fresh one") from exc
             if self._stopping:
                 break
             delay = next_backoff(attempt)
@@ -205,7 +215,7 @@ class ToolhostClient:
         if self.config.ws_headers:
             logger.info("dialing with %d bridge header(s): %s",
                         len(self.config.ws_headers), ", ".join(sorted(self.config.ws_headers)))
-        logger.info("connecting to %s as %s", self.config.ws_url, self.config.device_id)
+        logger.info("connecting to %s as %s", redact_url(self.config.ws_url), self.config.device_id)
         try:
             ws_ctx = await connect(
                 self.config.ws_url,
@@ -225,7 +235,7 @@ class ToolhostClient:
                 origin = headers.get("server") or headers.get("www-authenticate") or "unknown"
                 logger.error("handshake refused by %r (reason: %s)",
                              origin, getattr(response, "reason_phrase", None))
-                raise AuthRejected(
+                raise HandshakeRefused(
                     f"gateway refused the handshake (HTTP {status}); the credential or "
                     "single-use ticket for this spawn is spent — a respawn needs a fresh one"
                 ) from exc
@@ -294,52 +304,54 @@ class ToolhostClient:
         self.prompts.answer(frame.get("id") or "", frame.get("value"))
 
     async def _on_call(self, ws, frame: dict[str, Any]) -> None:
-        task = asyncio.create_task(self._run_call(ws, frame))
+        loop = asyncio.get_running_loop()
+
+        def send_chunk(call_id: str, data: str) -> None:
+            future = asyncio.run_coroutine_threadsafe(
+                self._maybe_send(ws, build_chunk(call_id, str(data))), loop)
+            with contextlib.suppress(Exception):
+                future.result(timeout=INBOUND_DEAD_SECONDS)
+
+        # Submitted here, on the recv loop, so a cancel frame read next finds the call.
+        wait = self.dispatcher.submit(frame, send_chunk, gate=self.prompts.gated)
+        task = asyncio.create_task(self._finish_call(ws, frame, wait))
         self._call_tasks.add(task)
         task.add_done_callback(self._call_tasks.discard)
 
     async def _on_cancel(self, ws, frame: dict[str, Any]) -> None:
-        call_id = frame.get("id")
-        if isinstance(call_id, str):
-            self.dispatcher.cancel(call_id)
-            logger.info("cancel %s (stop-relay; running handler is not killed)", call_id)
+        self.dispatcher.cancel(frame["id"])
+        logger.info("cancel %s", frame["id"])
 
     _FRAME_HANDLERS = {"ping": _on_ping, "prompt_answer": _on_prompt_answer,
                        "call": _on_call, "cancel": _on_cancel}
 
-    async def _run_call(self, ws, frame: dict[str, Any]) -> None:
-        loop = asyncio.get_running_loop()
-        connection = ws
-
-        def send_chunk(call_id: str, data: str) -> None:
-            future = asyncio.run_coroutine_threadsafe(
-                self._maybe_send(connection, build_chunk(call_id, str(data))), loop)
-            with contextlib.suppress(Exception):
-                future.result(timeout=INBOUND_DEAD_SECONDS)
-
+    async def _finish_call(self, ws, frame: dict[str, Any], wait) -> None:
         # The handler body runs in the dispatcher's pool; this coroutine only
         # awaits its outcome so the recv loop stays free for pings/cancels.
-        result_frame = await loop.run_in_executor(
-            None, lambda: self.dispatcher.run(frame, send_chunk, gate=self.prompts.gated))
-        await self._maybe_send(connection, result_frame)
+        result_frame = await asyncio.get_running_loop().run_in_executor(None, wait)
+        await self._maybe_send(ws, result_frame)
         logger.info("call %s %s → %s", frame.get("id"), frame.get("tool"),
                     "ok" if result_frame.get("ok") else "error")
 
-    async def _maybe_send(self, ws, frame: dict) -> None:
-        """Send on *ws* unless it is not the live socket (late result on a dead call)."""
+    async def _maybe_send(self, ws, frame: dict) -> bool:
+        """Send on *ws* unless it is not the live socket (late result on a dead call);
+        True when the frame went out."""
         if self._stopping or ws is not self._ws:
             logger.debug("dropping frame for stale connection: %s", frame.get("t"))
-            return
+            return False
         try:
             await ws.send(encode_frame(frame))
         except Exception as exc:
-            logger.debug("send failed (%s): %s", frame.get("t"), exc, exc_info=True)
+            logger.warning("send failed (%s): %s", frame.get("t"), exc, exc_info=True)
+            return False
+        return True
 
     def _send_from_thread(self, frame: dict) -> None:
-        """Thread-safe send used by the process-notification relay."""
+        """Thread-safe send for the process relay and prompt bridge; raises unless it went out."""
         loop = self._loop
         ws = self._ws
         if loop is None or ws is None or self._stopping:
             raise ConnectionError("not connected")
         future = asyncio.run_coroutine_threadsafe(self._maybe_send(ws, frame), loop)
-        future.result(timeout=INBOUND_DEAD_SECONDS)
+        if not future.result(timeout=INBOUND_DEAD_SECONDS):
+            raise ConnectionError(f"{frame.get('t')} frame not sent")
