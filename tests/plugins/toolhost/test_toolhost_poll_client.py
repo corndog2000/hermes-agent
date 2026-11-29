@@ -1,10 +1,10 @@
 """PollClient transport loop: hello → work → dispatch → result POST, auth exit,
 re-registration after a lost session — against a scripted fake HTTP client.
 
-Also covers the WS client's ticket lifecycle rule: a ``?ticket=`` URL is spent
-after the first dial, so ticketed sessions never retry in-process (AuthRejected
-→ exit 75 → supervisor mints a fresh ticket), while unticketed LAN URLs keep
-the classic reconnect loop.
+Also covers the WS client's ticket lifecycle rule: a spawn's ``LOCALRUN_WS_TICKET``
+is spent after the first dial, so ticketed sessions never retry in-process
+(AuthRejected → exit 75 → supervisor mints a fresh ticket), while unticketed
+loopback/LAN dials keep the classic reconnect loop.
 """
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ def toolhost(monkeypatch):
 def config(tmp_path):
     from toolhost import config as config_mod
     return config_mod.HostConfig(
-        ws_url="wss://gw.example/api/plugins/local-run/ws?ticket=t-1",
-        token="plugin-tok", device_id="dev-1", device_name="laptop",
+        ws_url="wss://gw.example/api/plugins/local-run/ws", ws_ticket="t-1",
+        device_id="dev-1", device_name="laptop",
         state_dir=tmp_path / "state",
         ws_headers={"authorization": "Bearer session-jwt"},
     )
@@ -121,7 +121,7 @@ def test_poll_loop_delivers_call_and_posts_result(toolhost, config):
         return action
 
     client, fake = _make(poll_mod, config, dispatcher, lambda fake, ref: [
-        lambda m, u: _Response(200, {"ok": True, "heartbeat_secs": 20}),        # hello
+        lambda m, u: _Response(200, {"ok": True, "heartbeat_secs": 20, "poll_secret": "ps-1"}),  # hello
         lambda m, u: _Response(200, {"frames": [json.dumps(call_frame),        # work #1
                                                 json.dumps({"t": "pong"})]}),
         wait_then_stop(fake, ref),                                              # work #2
@@ -131,13 +131,35 @@ def test_poll_loop_delivers_call_and_posts_result(toolhost, config):
     hellos = [s for s in fake.sent if s["url"].endswith("poll/hello")]
     assert len(hellos) == 1 and hellos[0]["json"]["hello"]["t"] == "hello"
     assert hellos[0]["json"]["hello"]["device_id"] == "dev-1"
-    assert hellos[0]["headers"].get("authorization") == "Bearer session-jwt"
-    assert hellos[0]["headers"].get("x-local-run-token") == "plugin-tok"
-    assert "?ticket" not in hellos[0]["url"] and "/api/plugins/local-run/poll/" in hellos[0]["url"]
-    works = [s for s in fake.sent if s["url"].endswith("poll/work")]
-    assert works[0]["params"]["device_id"] == "dev-1"
-    assert fake.posted_results() == [{"t": "result", "id": "c-9", "ok": True, "payload": "ran"}]
+    assert hellos[0]["headers"] == {"authorization": "Bearer session-jwt"}
+    # The wss dial URL becomes https for plain HTTP requests; the ticket is WS-only.
+    assert hellos[0]["url"] == "https://gw.example/api/plugins/local-run/poll/hello"
+    later = [s for s in fake.sent if not s["url"].endswith("poll/hello")]
+    assert later and all(s["headers"]["X-LocalRun-Poll-Secret"] == "ps-1" for s in later)
+    works = [s for s in later if s["url"].endswith("poll/work")]
+    assert works[0]["params"] == {"wait": poll_mod.POLL_HOLD_SECS}
+    frames = [s["json"] for s in later if s["url"].endswith("poll/frame")]
+    assert frames == [{"frame": {"t": "result", "id": "c-9", "ok": True, "payload": "ran"}}]
     assert dispatcher.frames == [call_frame]
+
+
+@pytest.mark.parametrize(("ws_url", "root"), [
+    ("wss://gw.example/api/plugins/local-run/ws", "https://gw.example/api/plugins/local-run/poll/"),
+    ("ws://127.0.0.1:9119/api/plugins/local-run/ws", "http://127.0.0.1:9119/api/plugins/local-run/poll/"),
+])
+def test_poll_root_maps_the_ws_scheme_to_http(toolhost, ws_url, root):
+    _client_mod, poll_mod = toolhost
+    assert poll_mod.poll_root(ws_url) == root
+
+
+def test_poll_hello_without_a_poll_secret_does_not_register(toolhost, config):
+    _client_mod, poll_mod = toolhost
+    client, fake = _make(poll_mod, config, _StubDispatcher(), lambda fake, ref: [
+        lambda m, u: _Response(200, {"ok": True, "heartbeat_secs": 20}),   # hello without a secret
+        lambda m, u: (ref["client"].stop(), _Response(200, {"ok": True, "poll_secret": "ps"}))[1],
+    ])
+    client.run_forever()
+    assert [s["url"].rsplit("/", 1)[1] for s in fake.sent] == ["hello", "hello"]  # never polled work
 
 
 def test_poll_auth_refusal_exits_auth_rejected(toolhost, config):
@@ -151,33 +173,31 @@ def test_poll_auth_refusal_exits_auth_rejected(toolhost, config):
 def test_poll_lost_registration_re_hellos(toolhost, config):
     _client_mod, poll_mod = toolhost
     client, fake = _make(poll_mod, config, _StubDispatcher(), lambda fake, ref: [
-        lambda m, u: _Response(200, {"ok": True, "heartbeat_secs": 20}),   # hello #1
+        lambda m, u: _Response(200, {"ok": True, "poll_secret": "ps-1"}),  # hello #1
         lambda m, u: _Response(404, {"detail": "no poll registration"}),   # work → lost
-        lambda m, u: _Response(200, {"ok": True, "heartbeat_secs": 20}),   # hello #2
+        lambda m, u: _Response(200, {"ok": True, "poll_secret": "ps-2"}),  # hello #2
         _stop_now(fake, ref),                                              # work → exit
     ])
     client.run_forever()
     hellos = [s for s in fake.sent if s["url"].endswith("poll/hello")]
     assert len(hellos) == 2
+    assert fake.sent[-1]["headers"]["X-LocalRun-Poll-Secret"] == "ps-2"  # the fresh registration's
 
 
-def test_poll_prompt_answer_and_cancel_are_handled(toolhost, config):
+def test_poll_cancel_is_handled_and_stray_frames_are_ignored(toolhost, config):
     _client_mod, poll_mod = toolhost
     dispatcher = _StubDispatcher()
-    answered: list = []
 
     client, _fake = _make(poll_mod, config, dispatcher, lambda fake, ref: [
-        lambda m, u: _Response(200, {"ok": True, "heartbeat_secs": 20}),
+        lambda m, u: _Response(200, {"ok": True, "poll_secret": "ps-1"}),
         lambda m, u: _Response(200, {"frames": [
-            json.dumps({"t": "prompt_answer", "id": "pr-1", "value": "hunter2"}),
+            json.dumps({"t": "prompt_answer", "id": "pr-1", "value": "hunter2"}),  # no such frame any more
             json.dumps({"t": "cancel", "id": "c-9"}),
             json.dumps({"t": "call"}),  # malformed-but-typed: unknown id, must not crash
         ]}),
         _stop_now(fake, ref),
     ])
-    client.prompts.answer = lambda pid, value: answered.append((pid, value)) or True
     client.run_forever()
-    assert answered == [("pr-1", "hunter2")]
     assert dispatcher.frames == [{"t": "call"}]
     assert dispatcher.cancelled == ["c-9"]
 
@@ -186,7 +206,7 @@ def test_poll_prompt_answer_and_cancel_are_handled(toolhost, config):
 
 def test_ticketed_session_failure_exits_immediately(toolhost, config):
     client_mod, _poll_mod = toolhost
-    client = client_mod.ToolhostClient(config, host_version="0-test")  # ws_url carries ?ticket=
+    client = client_mod.ToolhostClient(config, host_version="0-test")  # config carries a ticket
     dials = []
 
     async def failing_session():
@@ -216,7 +236,7 @@ def test_ticketed_clean_session_end_also_exits(toolhost, config):
 def test_unticketed_url_keeps_reconnect_loop(toolhost, tmp_path):
     client_mod, _poll_mod = toolhost
     cfg = client_mod.HostConfig(
-        ws_url="ws://127.0.0.1:9119/api/plugins/local-run/ws", token="t",
+        ws_url="ws://127.0.0.1:9119/api/plugins/local-run/ws",
         device_id="dev-1", device_name="laptop", state_dir=tmp_path / "state",
     )
     client = client_mod.ToolhostClient(cfg, host_version="0-test")
@@ -239,7 +259,8 @@ def test_main_auto_falls_back_to_poll_when_ws_refused(toolhost, monkeypatch, cap
     client_mod, poll_mod = toolhost
     from toolhost import __main__ as toolhost_main
 
-    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws?ticket=t")
+    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws")
+    monkeypatch.setenv("LOCALRUN_WS_TICKET", "t")
     monkeypatch.delenv("LOCALRUN_TRANSPORT", raising=False)  # default "auto"
     monkeypatch.setattr(
         client_mod.ToolhostClient, "run_forever",
@@ -258,7 +279,8 @@ def test_main_auto_spent_ticket_respawns_on_ws(toolhost, monkeypatch, capsys):
     client_mod, poll_mod = toolhost
     from toolhost import __main__ as toolhost_main
 
-    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws?ticket=t")
+    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws")
+    monkeypatch.setenv("LOCALRUN_WS_TICKET", "t")
     monkeypatch.delenv("LOCALRUN_TRANSPORT", raising=False)
     monkeypatch.setattr(
         client_mod.ToolhostClient, "run_forever",
@@ -276,7 +298,7 @@ def test_main_auto_exit75_when_poll_also_refused(toolhost, monkeypatch, capsys):
     client_mod, poll_mod = toolhost
     from toolhost import __main__ as toolhost_main
 
-    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws?ticket=t")
+    monkeypatch.setenv("LOCALRUN_WS_URL", "https://gw.example/api/plugins/local-run/ws")
     monkeypatch.delenv("LOCALRUN_TRANSPORT", raising=False)
     monkeypatch.setattr(
         client_mod.ToolhostClient, "run_forever",

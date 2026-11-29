@@ -1,18 +1,19 @@
-"""``local-run`` — run the agent's hands on a paired laptop, not the gateway.
+"""``local-run`` — run the agent's hands on the user's own laptop, not the gateway.
 
 Overrides the machine-bound built-in tools (``terminal``/``process_manage``, file tools,
 ``execute_code``, browser tools, ``computer_use``) with routing handlers that RPC the call over a
 dial-out WebSocket (or HTTPS long-poll) to an online device (a headless Hermes ToolHost; the
-Hermes Desktop app supervises it). A session claimed to a device runs there or fails loudly;
-an unclaimed session follows the last-used device, then ``default_device``, then (annotated)
-the saved built-in on the gateway — a chat from the phone never hard-fails because a laptop
-is asleep.
+Hermes Desktop app supervises it).
+
+Routing is per turn: a call reaches a device only when the turn's client label names that
+``device_id``, the device is online in this profile, and the turn's server-stamped principal is
+the one that registered the device (``ctx.turn_device()``). A labelled turn whose device fails
+either check gets a loud ``tool_error`` and nothing runs anywhere. A turn with no device label
+(messaging, cron, webhook, API server, another client) runs the gateway built-in, annotated.
 
 Operator config (``plugins.entries.local-run.settings``):
-  token             shared bearer ToolHosts present; without it only the dashboard's own
-                    credential or a loopback device on a loopback dashboard is admitted
-  default_device    routing target for unclaimed sessions with no last-used device
-  fallback_to_gateway  true (default); false = 'no device' error to the model instead
+  fallback_to_gateway  true (default); false = unlabelled turns get an error instead of the
+                       gateway built-in
 """
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ _OVERRIDES: dict[str, tuple[str, str]] = {
     "computer_use": ("computer_use", "🖱️"),
 }
 
-_GATEWAY_NOTE = "[routed: ran on gateway server — no online local device for this session]"
+_GATEWAY_NOTE = "[routed: ran on gateway server — this turn names no local device]"
 
 
 def _load_sibling(name: str) -> ModuleType:
@@ -88,13 +89,13 @@ def register(ctx) -> None:
     profile = host_module.profile_key()  # register() runs in the registering profile's scope
     host = host_module.get_host(profile)
     host.bind_config(ctx.get_config)
-    host.bind_persistence(lambda doc: ctx.state.set("claims_v2", doc), ctx.state.get("claims_v2", {}) or {})
+    host.bind_pins(lambda pins: ctx.state.set("device_pins", pins), ctx.state.get("device_pins", {}))
 
     ctx.register_cli_command(
-        name="local-run", help="Run agent tools on a paired laptop (settings, pairing)",
+        name="local-run", help="Run agent tools on the user's own laptop (settings)",
         setup_fn=_setup_cli, handler_fn=_cli_command,
-        description=("Override machine-bound built-in tools and execute them on an online device over "
-                     "the dial-out ToolHost socket. See: hermes local-run status"))
+        description=("Override machine-bound built-in tools and execute them on the device the turn's "
+                     "client names, over the dial-out ToolHost socket. See: hermes local-run status"))
 
     installer = _Installer(ctx, host, bus_module)
 
@@ -161,48 +162,45 @@ class _Installer:
 
     def _handler(self, tool_name: str, original: Callable) -> Callable:
         def _handler(args, **kw):
-            return _route(self._host, self._bus, tool_name, args, kw, original)
+            return _route(self._host, self._bus, self._ctx.turn_device(), tool_name, args, kw, original)
         return _handler
 
 
-def _route(host, bus_module, tool_name: str, args: Any, kw: dict, original: Callable) -> Any:
-    """One tool call: routed device → RPC; unclaimed with no device → the gateway's own handler."""
+def _route(host, bus_module, turn, tool_name: str, args: Any, kw: dict, original: Callable) -> Any:
+    """One tool call. *turn* is ``ctx.turn_device()``: the device the turn's client named and the
+    turn's server-stamped principal (a delegated child carries its parent turn's), or None."""
     from tools.registry import tool_error
 
     if not isinstance(args, dict):
         args = {}
-    session_key = str(kw.get("session_id") or kw.get("task_id") or "")
-    claimed = host.claim_for(session_key) if session_key else None
-    device = host.route_device(session_key, default_device=str(host.config("default_device", "") or ""))
-    if device is not None:
-        try:
-            outcome = bus_module.dispatch_tool(
-                host, device, tool_name, args, task_id=kw.get("task_id"), session_id=kw.get("session_id"))
-        except bus_module.DeliveryUnknown as exc:
-            return tool_error(str(exc))
-        except bus_module.DeviceUnavailable as exc:
-            if claimed:
-                return _claimed_offline_error(tool_error, claimed)
-            if not host.config("fallback_to_gateway", True):
-                return tool_error(f"local-run: {exc}")
-            return _annotate_gateway(original(args, **kw))
-        if outcome.get("ok"):
-            return outcome["payload"]
-        return tool_error(outcome.get("error") or "device call failed")
-    # A session explicitly claimed to a device must NEVER run elsewhere: the user asked for
-    # their machine (the model cannot tell a container screenshot from a laptop one). Only
-    # unclaimed sessions honor fallback_to_gateway (channels and headless clients).
-    if claimed:
-        return _claimed_offline_error(tool_error, claimed)
-    if not host.config("fallback_to_gateway", True):
-        return tool_error("local-run: no online local device and fallback_to_gateway is off")
-    return _annotate_gateway(original(args, **kw))
+    if turn is None:
+        if not host.config("fallback_to_gateway", True):
+            return tool_error("local-run: this turn names no local device and fallback_to_gateway is off")
+        return _annotate_gateway(original(args, **kw))
+    # A turn that names a device runs there or nowhere: the user asked for their machine (the
+    # model cannot tell a container screenshot from a laptop one).
+    device = host.online_device(turn.device_id)
+    refusal = _device_refusal(device, turn)
+    if refusal is not None:
+        return tool_error(f"local-run: {refusal}; the tool did NOT run anywhere.")
+    try:
+        outcome = bus_module.dispatch_tool(
+            host, device, tool_name, args, task_id=kw.get("task_id"), session_id=kw.get("session_id"))
+    except (bus_module.DeliveryUnknown, bus_module.DeviceUnavailable) as exc:
+        return tool_error(f"local-run: {exc}")
+    if outcome.get("ok"):
+        return outcome["payload"]
+    return tool_error(outcome.get("error") or "device call failed")
 
 
-def _claimed_offline_error(tool_error, device_id: str) -> str:
-    return tool_error(
-        f"local-run: this session is claimed to device {device_id} but that device is offline. "
-        "Start Hermes Desktop (ToolHost) on that machine; the tool did NOT run anywhere.")
+def _device_refusal(device, turn) -> str | None:
+    """Why *turn* may not use *device* (its named device, None when offline), or None when it may."""
+    if device is None:
+        return (f"device {turn.device_id} is not connected to this gateway/profile "
+                "(start Hermes Desktop with local tools enabled on that machine)")
+    if turn.principal is None or device.principal != turn.principal:
+        return f"device {turn.device_id} is registered by a different account than this turn's"
+    return None
 
 
 def _annotate_gateway(result: Any) -> Any:
@@ -217,27 +215,17 @@ def _annotate_gateway(result: Any) -> Any:
     return result  # anything else is the registry's to reject, unchanged
 
 
-# ── CLI: hermes local-run {status,pair} ───────────────────────────────────────
-# The roster and claims live in the running gateway; ``GET/POST /api/plugins/local-run/devices``
-# (and ``/devices/claim``) on its dashboard are their surface. The CLI reports this profile's
-# configuration only.
+# ── CLI: hermes local-run status ──────────────────────────────────────────────
+# The roster lives in the running gateway; ``GET /api/plugins/local-run/devices`` on its
+# dashboard is its surface. The CLI reports this profile's configuration only.
 def _setup_cli(subparser) -> None:
     subs = subparser.add_subparsers(dest="local_run_command")
     subs.add_parser("status", help="this profile's local-run settings")
-    subs.add_parser("pair", help="print the ToolHost connection settings (token + ws url)")
 
 
 def _cli_command(args) -> int:
     host = _load_sibling("host").get_host()
-    token = str(host.config("token", "") or "")
-    if getattr(args, "local_run_command", None) == "pair":
-        print("ToolHost environment (set these on the laptop, or let Hermes Desktop manage them):")
-        print("  LOCALRUN_WS_URL=wss://<gateway-host>/api/plugins/local-run/ws")
-        print(f"  LOCALRUN_TOKEN={token or '(unset — set plugins.entries.local-run.settings.token; without it the gateway admits only dashboard-authenticated or loopback devices)'}")
-        return 0
     print("local-run (configuration; the device roster lives in the running gateway: "
           "GET /api/plugins/local-run/devices)")
     print(f"  fallback_to_gateway  : {bool(host.config('fallback_to_gateway', True))}")
-    print(f"  default_device       : {host.config('default_device', '') or '(none)'}")
-    print(f"  token configured     : {bool(token)}")
     return 0

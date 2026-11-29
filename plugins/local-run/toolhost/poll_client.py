@@ -1,17 +1,18 @@
 """Long-poll device transport — the plan §2 fallback for proxies that refuse WS.
 
 Same frames, dispatcher, prompts, and process relay as the WS client; the wire
-is plain HTTPS: ``POST poll/hello`` registers (identical ``hello`` frame),
-``GET poll/work`` long-polls ~25s for call frames, ``POST poll/frame`` carries
-device→gateway results/events. Liveness is the poll cadence itself (the gateway
-drops registrations after ``host.POLL_STALE_SECS`` of silence).
+is plain HTTPS: ``POST poll/hello`` registers (identical ``hello`` frame) and
+answers a per-registration ``poll_secret``; ``GET poll/work`` long-polls ~25s for
+call frames and ``POST poll/frame`` carries device→gateway results/events, both
+under that secret (``X-LocalRun-Poll-Secret``), which names the registration —
+the device id never rides these requests. Liveness is the poll cadence itself
+(the gateway drops registrations after ``host.POLL_STALE_SECS`` of silence).
 
-Auth is header-only — the bridge ``Authorization`` (remote session bearer, which
-the gateway's auth layer accepts on plain REST) plus the plugin token in
-``x-local-run-token``. No single-use ticket rides here, so unlike the WS client
-a poll reconnect costs nothing and keeps the same credential for the process
-lifetime; a 401/403 still exits via ``AuthRejected`` so the supervisor can
-re-evaluate the LOCALRUN_* bridge (expired remote session).
+Auth is the primary connection's headers (the remote session, which the
+gateway's auth layer accepts on plain REST). No single-use ticket rides here, so
+unlike the WS client a poll reconnect costs nothing and keeps the same
+credential for the process lifetime; a 401/403 still exits via ``AuthRejected``
+so the supervisor can re-evaluate the LOCALRUN_* bridge (expired remote session).
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import platform
 import sys
 import threading
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from ._codec import build_chunk, build_hello, frame_from_gateway
 from .client import (
@@ -36,7 +38,16 @@ logger = logging.getLogger("toolhost")
 
 POLL_HOLD_SECS = 25.0            # plan §2: "25s polling, deltas per tick"
 POLL_REQUEST_TIMEOUT_SECS = 40.  # hold + proxy slack
+POLL_SECRET_HEADER = "X-LocalRun-Poll-Secret"
 _POLL_AUTH_STATUSES = (401, 403)
+_HTTP_SCHEMES = {"wss": "https", "ws": "http"}
+
+
+def poll_root(ws_url: str) -> str:
+    """``<plugin base>/poll/`` over HTTP(S) for the plugin's ``…/ws`` dial URL (query dropped)."""
+    parts = urlsplit(ws_url)
+    path = parts.path.removesuffix("/ws").rstrip("/") + "/poll/"
+    return urlunsplit((_HTTP_SCHEMES.get(parts.scheme, parts.scheme), parts.netloc, path, "", ""))
 
 
 class PollClient:
@@ -44,6 +55,7 @@ class PollClient:
 
     def __init__(self, config: HostConfig, *,
                  dispatcher: Optional[ToolDispatcher] = None,
+                 prompts: Optional[PromptBridge] = None,
                  host_version: str = "",
                  http_factory: Optional[Callable[[], Any]] = None):
         self.config = config
@@ -51,52 +63,43 @@ class PollClient:
         self.host_version = host_version
         self._stopping = False
         self._wake = threading.Event()
-        base, _, _query = config.ws_url.partition("?")
-        base = base.removesuffix("/ws")
-        self._root = base.rstrip("/") + "/poll/"
-        # The ?ticket= query is deliberately dropped: it is single-use WS auth, and
-        # every poll request is a separate call — REST rides the bridge bearer,
-        # which the gateway's auth layer demonstrably accepts on /api/plugins/*.
-        self._headers: dict[str, str] = {}
-        bridge = dict(config.ws_headers or {})
-        self._headers.update(bridge)
-        has_auth = any(str(name).lower() == "authorization" for name in bridge)
-        if config.token:
-            if has_auth:
-                self._headers["x-local-run-token"] = config.token
-            else:
-                self._headers["Authorization"] = f"Bearer {config.token}"
+        self._root = poll_root(config.ws_url)
+        self._headers: dict[str, str] = dict(config.ws_headers or {})
+        self._secret = ""  # this registration's poll_secret, set by every hello
         if http_factory is not None:
             self._http = http_factory()
         else:
             import httpx  # lazy: only the poll transport needs it (payload python may lack it)
             self._http = httpx.Client(timeout=httpx.Timeout(POLL_REQUEST_TIMEOUT_SECS, connect=10.0))
         self._relay = ProcessNotificationRelay(self._post_frame)
-        self.prompts = PromptBridge(self._post_frame)
+        # Without a local channel (not spawned by the Desktop) every prompt fails closed.
+        self.prompts = prompts or PromptBridge(None, confirm=config.confirm)
 
     # ---- wire helpers ---------------------------------------------------
 
     def _url(self, endpoint: str) -> str:
         return f"{self._root}{endpoint}"
 
-    def _request(self, method: str, endpoint: str, *,
-                 params: Optional[dict] = None, json_body: Optional[dict] = None) -> Any:
+    def _request(self, method: str, endpoint: str, *, params: Optional[dict] = None,
+                 json_body: Optional[dict] = None, registered: bool = True) -> Any:
+        headers = dict(self._headers)
+        if registered:
+            headers[POLL_SECRET_HEADER] = self._secret
         try:
             response = self._http.request(method, self._url(endpoint),
-                                          params=params, json=json_body, headers=self._headers)
+                                          params=params, json=json_body, headers=headers)
         except Exception as exc:  # httpx.TransportError and friends
             raise ConnectionError(f"poll {endpoint}: {type(exc).__name__}: {exc}") from exc
         if response.status_code in _POLL_AUTH_STATUSES:
             raise AuthRejected(
                 f"gateway refused the poll {endpoint} (HTTP {response.status_code}); the remote "
-                "session is spent or the plugin token mismatched — a respawn re-reads the bridge"
+                "session is spent — a respawn re-reads the bridge"
             )
         return response
 
     def _post_frame(self, frame: dict[str, Any]) -> None:
-        """Sender-thread send (process relay, prompt workers): POST poll/frame."""
-        response = self._request("POST", "frame",
-                                 json_body={"device_id": self.config.device_id, "frame": frame})
+        """Sender-thread send (process relay, call results): POST poll/frame."""
+        response = self._request("POST", "frame", json_body={"frame": frame})
         if response.status_code != 200:
             raise ConnectionError(f"poll frame POST -> HTTP {response.status_code}")
 
@@ -142,15 +145,19 @@ class PollClient:
             processes=live_process_ids(),
         )
         logger.info("poll hello to %s as %s", self._url("hello"), self.config.device_id)
-        response = self._request("POST", "hello", json_body={"hello": hello})
+        response = self._request("POST", "hello", json_body={"hello": hello}, registered=False)
         if response.status_code != 200:
             raise ConnectionError(f"poll hello -> HTTP {response.status_code}")
-        logger.info("poll registered (heartbeat_secs=%s)", response.json().get("heartbeat_secs"))
+        body = response.json()
+        secret = body.get("poll_secret")
+        if not isinstance(secret, str) or not secret:
+            raise ConnectionError("poll hello answered without a poll_secret")
+        self._secret = secret
+        logger.info("poll registered (heartbeat_secs=%s)", body.get("heartbeat_secs"))
 
     def _work_loop(self) -> None:
         while not self._stopping:
-            response = self._request("GET", "work",
-                                     params={"device_id": self.config.device_id, "wait": POLL_HOLD_SECS})
+            response = self._request("GET", "work", params={"wait": POLL_HOLD_SECS})
             if response.status_code == 404:
                 raise ConnectionError("poll registration lost (gateway restart?) — re-hello")
             if response.status_code != 200:
@@ -180,8 +187,6 @@ class PollClient:
             if isinstance(call_id, str):
                 self.dispatcher.cancel(call_id)
                 logger.info("cancel %s", call_id)
-        elif kind == "prompt_answer":
-            self.prompts.answer(str(frame.get("id") or ""), frame.get("value"))
         # ping/pong: the poll request itself is the heartbeat — nothing to answer.
 
     def _send_chunk(self, call_id: str, data: str) -> None:
@@ -197,7 +202,7 @@ class PollClient:
             logger.info("call %s %s → %s", frame.get("id"), frame.get("tool"),
                         "ok" if result_frame.get("ok") else "error")
         except AuthRejected:
-            # An answer/chunk POST proved the session dead: end the whole transport.
+            # A result/chunk POST proved the session dead: end the whole transport.
             self.stop()
             raise
         except Exception as exc:

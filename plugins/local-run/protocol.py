@@ -10,9 +10,11 @@ has exactly one definition. Frame kinds:
   chunk      device → gateway: incremental output for a streaming call
   result     device → gateway: terminal outcome of a call (ok/error)
   cancel     gateway → device: abort a queued or running call (the user's /stop)
-  event          device → gateway: out-of-band notification (process completion, prompt request)
-  prompt_answer  gateway → device: the user's answer to a pending prompt_request event
-  ping/pong      gateway keepalive; two missed pings drops the connection
+  event      device → gateway: out-of-band notification (process completion)
+  ping/pong  gateway keepalive; two missed pings drops the connection
+
+Prompts (vault, 2FA, approvals, confirmations) never cross this channel: the ToolHost asks the
+Desktop that launched it over its local stdio channel.
 
 A successful ``result`` carries ``payload``: the tool's string result, or the registry's
 multimodal envelope ``{"_multimodal": true, "content": [...], "text_summary"?: str}`` unchanged
@@ -27,15 +29,14 @@ from typing import Any, Optional
 # websockets ``max_size`` all read this, so a frame one side accepts the other can carry.
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 
-FRAME_TYPES = frozenset({"hello", "hello_ok", "call", "chunk", "result", "cancel", "event",
-                         "prompt_answer", "ping", "pong"})
+FRAME_TYPES = frozenset({"hello", "hello_ok", "call", "chunk", "result", "cancel", "event", "ping", "pong"})
 # Frames that carry a call id and must always have one.
-_ID_REQUIRED = frozenset({"call", "chunk", "result", "cancel", "prompt_answer"})
+_ID_REQUIRED = frozenset({"call", "chunk", "result", "cancel"})
 # Frames only the gateway may send (the device's direction guard).
-_FROM_GATEWAY = frozenset({"hello_ok", "call", "cancel", "prompt_answer", "ping"})
+_FROM_GATEWAY = frozenset({"hello_ok", "call", "cancel", "ping"})
 
-# Announced in hello. 1 = shared bearer token (the only auth the gateway implements).
-PROTOCOL_VERSION = 1
+# Announced in hello. 2 = devices admitted by the dashboard's own credential, prompts local.
+PROTOCOL_VERSION = 2
 
 
 class FrameError(ValueError):
@@ -133,9 +134,3 @@ def build_error(call_id: str, error: str) -> dict[str, Any]:
 
 def build_chunk(call_id: str, data: str) -> dict[str, Any]:
     return {"t": "chunk", "id": call_id, "data": data}
-
-
-def build_prompt_answer(prompt_id: str, value: Any) -> dict[str, Any]:
-    """The gateway's answer to a device ``prompt_request`` event. ``value`` is the
-    prompt kind's answer shape (see toolhost/prompts.py); None means declined/expired."""
-    return {"t": "prompt_answer", "id": prompt_id, "value": value}

@@ -61,9 +61,7 @@ def _run(tmp_path: Path, mode: str) -> str:
         "    - local-run\n"
         "  entries:\n"
         "    local-run:\n"
-        "      allow_tool_override: true\n"
-        "      settings:\n"
-        "        token: t\n",
+        "      allow_tool_override: true\n",
         encoding="utf-8",
     )
     proc = subprocess.run(

@@ -1,15 +1,18 @@
 """Fork-plan v2 feature-parity acceptance suite.
 
-One live uvicorn gateway (``plugins/local-run/api.py``) plus real ``toolhost.client``
-threads dialing it over loopback WS; override handlers route to real registry tools
-on this machine. Organized by the plan's capability groups so a red test names the
-feature that broke:
+One live uvicorn gateway (``plugins/local-run/api.py``, an auth-less loopback dashboard) plus
+real ``toolhost.client`` threads dialing it over loopback WS (principal ``loopback``); override
+handlers route to real registry tools on this machine for turns whose client label (bound
+through the real core surface-turn seam) names the device. Organized by the plan's capability
+groups so a red test names the feature that broke:
 
   P2 Terminal & Processes · P2 File Operations · P3 Code Execution ·
-  P4 Browser Automation (vault-prompt wire round trip) · P5 Computer Use ·
-  Routing & parity semantics (claim, fallback, audit, device switch, handshake).
+  P4 Browser Automation (local prompt channel) · P5 Computer Use ·
+  Routing & parity semantics (per-turn device, fallback, audit, device switch, handshake).
 
-Unit-level behavior lives in tests/plugins/toolhost/ and test_local_run_*.py; this
+Each device runs with confirm=``dangerous`` and a local prompt channel that approves (the
+Desktop user clicking Allow): the suite runs ``python -c`` commands, which ask for consent, on
+purpose. Unit-level behavior lives in tests/plugins/toolhost/ and test_local_run_*.py; this
 file proves the end-to-end contracts the plan promises on the merged tree.
 """
 from __future__ import annotations
@@ -22,8 +25,8 @@ import socket
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,7 +36,7 @@ from fastapi import FastAPI
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = ROOT / "plugins" / "local-run"
-TOKEN = "parity-token"
+OWNER = "loopback"
 
 
 def _free_port() -> int:
@@ -59,6 +62,14 @@ def _load_pinned(name: str, filename: str):
     return module
 
 
+@contextmanager
+def turn(device: str, principal: str = OWNER):
+    from gateway.session_surface import surface_turn_scope
+    with surface_turn_scope({"client": {"name": "hermes-desktop", "kind": "desktop", "device_id": device},
+                             "principal": principal}):
+        yield
+
+
 @pytest.fixture(scope="module")
 def env(tmp_path_factory):
     """Gateway + override ctx + device `parity-a`, alive for the whole module."""
@@ -71,7 +82,8 @@ def env(tmp_path_factory):
 
     api = _load_pinned("_hermes_localrun_api_parity", "api.py")
     host = api._host()
-    host.bind_config(lambda _key, default=None: {"token": TOKEN, "fallback_to_gateway": True}.get(_key, default))
+    settings = {"fallback_to_gateway": True}
+    host.bind_config(lambda key, default=None: settings.get(key, default))
 
     app = FastAPI()
     app.include_router(api.router)
@@ -102,10 +114,14 @@ def env(tmp_path_factory):
             self.tools: dict[str, dict] = {}
 
         def get_config(self, key, default=None):
-            return {"token": TOKEN, "fallback_to_gateway": True}.get(key, default)
+            return settings.get(key, default)
 
         def has_capability(self, capability):
             return True
+
+        def turn_device(self):
+            from hermes_cli.plugin_session import turn_device
+            return turn_device()
 
         def register_tool(self, **kw):
             self.tools[kw["name"]] = kw
@@ -135,15 +151,26 @@ def env(tmp_path_factory):
     try:
         from toolhost import client as toolhost_client
         from toolhost import config as toolhost_config
+        from toolhost.prompts import PromptBridge
     finally:
         sys.path.remove(str(PLUGIN_DIR))
 
-    def make_client(device_id: str):
+    def make_client(device_id: str, answers: dict | None = None):
+        """A ToolHost whose local channel answers each prompt kind from *answers* (default:
+        allow consents and confirmations once)."""
         os.environ["LOCALRUN_WS_URL"] = f"ws://127.0.0.1:{port}/ws"
-        os.environ["LOCALRUN_TOKEN"] = TOKEN
         os.environ["LOCALRUN_DEVICE_ID"] = device_id
         os.environ["LOCALRUN_DEVICE_NAME"] = device_id.upper()
-        client = toolhost_client.ToolhostClient(toolhost_config.from_env(), host_version="parity-host")
+        os.environ["LOCALRUN_CONFIRM"] = "dangerous"
+        replies = {"consent": True, "confirm": "once", **(answers or {})}
+        cfg = toolhost_config.from_env()
+
+        def local_channel(message):
+            if message["t"] == "prompt":
+                bridge.answer(message["id"], replies.get(message["kind"]))
+
+        bridge = PromptBridge(local_channel, confirm=cfg.confirm)
+        client = toolhost_client.ToolhostClient(cfg, host_version="parity-host", prompts=bridge)
         threading.Thread(target=client.run_forever, daemon=True).start()
         deadline = time.time() + 20
         while time.time() < deadline and not host.online_device(device_id):
@@ -153,31 +180,10 @@ def env(tmp_path_factory):
 
     client_a = make_client("parity-a")
 
-    stop_pane = threading.Event()
-
-    def approve_consents():
-        """The Desktop user clicking Allow: routed dangerous commands (``python -c`` here) wait
-        on a consent prompt in the pane, and this suite runs them on purpose."""
-        while not stop_pane.wait(0.1):
-            for row in host.prompts():
-                if row["kind"] != "consent":
-                    continue
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/prompts/answer", method="POST",
-                    data=json.dumps({"prompt_id": row["prompt_id"], "value": True}).encode(),
-                    headers={"Content-Type": "application/json"})
-                try:
-                    urllib.request.urlopen(req, timeout=10).close()
-                except urllib.error.HTTPError:
-                    pass  # already answered, expired or the device left: nothing to approve
-
-    threading.Thread(target=approve_consents, daemon=True).start()
-
-    e = SimpleNamespace(host=host, api=api, ctx=ctx, port=port, home=home,
+    e = SimpleNamespace(host=host, api=api, ctx=ctx, port=port, home=home, settings=settings,
                         client_a=client_a, make_client=make_client)
     yield e
 
-    stop_pane.set()
     client_a.stop()
     server.should_exit = True
     os.environ.clear()
@@ -186,24 +192,22 @@ def env(tmp_path_factory):
         del sys.modules[key]
 
 
-def route(env, tool: str, args: dict, session: str) -> str:
-    """One override-handler call exactly as model_tools would make it."""
-    out = env.ctx.tools[tool]["handler"](args, task_id="parity", session_id=session)
-    return out if isinstance(out, str) else json.dumps(out)
+def route(env, tool: str, args: dict, session: str, device: str | None = "parity-a",
+          principal: str = OWNER) -> str:
+    """One override-handler call exactly as model_tools would make it, in a turn whose client
+    names *device* (None: a turn that names no device)."""
+    def call():
+        out = env.ctx.tools[tool]["handler"](args, task_id="parity", session_id=session)
+        return out if isinstance(out, str) else json.dumps(out)
+
+    if device is None:
+        return call()
+    with turn(device, principal):
+        return call()
 
 
-def claim(env, session: str, device: str = "parity-a"):
-    env.host.claim(session, device)
-
-
-def http(env, path: str, body: dict | None = None):
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{env.port}{path}",
-        data=None if body is None else json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST" if body is not None else "GET",
-    )
-    with urllib.request.urlopen(req, timeout=15) as r:
+def http(env, path: str):
+    with urllib.request.urlopen(f"http://127.0.0.1:{env.port}{path}", timeout=15) as r:
         return json.loads(r.read())
 
 
@@ -212,19 +216,17 @@ def http(env, path: str, body: dict | None = None):
 
 def test_terminal_exit_codes_and_stderr(env):
     """Plan P2: real shell execution, real exit status, stderr captured."""
-    session = "s-term-exit"
-    claim(env, session)
-    out = json.loads(route(env, "terminal", {"command": _py("import sys;print('to-err',file=sys.stderr);sys.exit(3)")}, session))
+    out = json.loads(route(env, "terminal", {"command": _py("import sys;print('to-err',file=sys.stderr);sys.exit(3)")},
+                           "s-term-exit"))
     assert out["exit_code"] == 3
     assert "to-err" in (out.get("output") or "") + (out.get("error") or "")
 
 
 def test_terminal_timeout_bounds_the_run(env):
     """Plan P2: a hung command is killed at its timeout, not left running."""
-    session = "s-term-timeout"
-    claim(env, session)
     started = time.time()
-    out = json.loads(route(env, "terminal", {"command": _py("import time;time.sleep(60)"), "timeout": 1}, session))
+    out = json.loads(route(env, "terminal", {"command": _py("import time;time.sleep(60)"), "timeout": 1},
+                           "s-term-timeout"))
     assert time.time() - started < 30
     assert out.get("exit_code") not in (0,) or out.get("error")
 
@@ -232,7 +234,6 @@ def test_terminal_timeout_bounds_the_run(env):
 def test_background_process_lifecycle(env):
     """Plan P2: background start → poll → kill → gone, all routed to the device."""
     session = "s-proc-lifecycle"
-    claim(env, session)
     started = json.loads(route(env, "terminal", {"command": _py("import time;time.sleep(120)"), "background": True}, session))
     proc_id = started.get("session_id") or started.get("process_id")
     assert proc_id, f"background start returned no id: {started}"
@@ -255,17 +256,14 @@ def test_background_process_lifecycle(env):
 
 def test_file_write_read_round_trip(env):
     session = "s-file-roundtrip"
-    claim(env, session)
     target = env.home / "parity" / "notes.txt"
     written = json.loads(route(env, "write_file", {"path": str(target), "content": "alpha parity line\n"}, session))
     assert written.get("verified") is True and written.get("bytes_written") == len("alpha parity line\n")
-    read = route(env, "read_file", {"path": str(target)}, session)
-    assert "alpha parity line" in read
+    assert "alpha parity line" in route(env, "read_file", {"path": str(target)}, session)
 
 
 def test_search_files_finds_written_token(env):
     session = "s-file-search"
-    claim(env, session)
     target = env.home / "parity" / "needle.txt"
     route(env, "write_file", {"path": str(target), "content": "findme-88121\n"}, session)
     hits = route(env, "search_files", {"pattern": "findme-88121", "path": str(env.home / "parity")}, session)
@@ -274,9 +272,7 @@ def test_search_files_finds_written_token(env):
 
 def test_huge_output_is_capped_not_leaked(env):
     """Plan P2/P3: oversized tool output is capped on the wire, not streamed whole."""
-    session = "s-file-cap"
-    claim(env, session)
-    out = route(env, "terminal", {"command": _py("print('x'*300000)")}, session)
+    out = route(env, "terminal", {"command": _py("print('x'*300000)")}, "s-file-cap")
     assert len(out) < 250_000
     assert "truncated" in out.lower() or "x" * 300000 not in out
 
@@ -287,7 +283,6 @@ def test_huge_output_is_capped_not_leaked(env):
 def test_execute_code_reuses_kernel_within_session(env):
     """Plan P3: execute_code runs on the device; the same session reuses the kernel."""
     session = "s-code-kernel"
-    claim(env, session)
     first = json.loads(route(env, "execute_code", {"code": "print(6 * 7)"}, session))
     assert first["status"] == "success" and "42" in first["output"]
     second = json.loads(route(env, "execute_code", {"code": "print('second')"}, session))
@@ -295,53 +290,34 @@ def test_execute_code_reuses_kernel_within_session(env):
     assert second["kernel"]["execution_count"] > first["kernel"]["execution_count"] or second["kernel"]["reused"]
 
 
-# ── P4: Browser Automation + vault prompts ─────────────────────────────────
+def test_execute_code_denied_on_the_device_never_runs(env):
+    """Every execute_code script asks the device's own user; a decline runs nothing."""
+    client = env.make_client("parity-deny", answers={"consent": False})
+    marker = env.home / "parity" / "denied.txt"
+    try:
+        out = route(env, "execute_code", {"code": f"open(r'{marker}','w').close()"}, "s-deny", device="parity-deny")
+        assert not marker.exists(), out
+        assert "the user did not allow execute_code" in out
+    finally:
+        client.stop()
+
+
+# ── P4: Browser Automation + local prompts ─────────────────────────────────
 
 
 def test_browser_exec_override_registered(env):
     assert "browser_exec" in env.ctx.tools
 
 
-def test_vault_prompt_round_trips_over_the_wire(env):
-    """Plan P4: a secret prompt raised on the device reaches the gateway pane and
-    the typed answer travels back over the same socket."""
-    client_b = env.make_client("parity-prompt")
+def test_vault_prompt_is_answered_on_the_local_channel(env):
+    """Plan P4: a secret prompt raised on the device is answered by the Desktop that launched
+    it; nothing about it reaches the gateway."""
+    client = env.make_client("parity-prompt", answers={"secret": "master-password"})
     try:
-        got: list = []
-        threading.Thread(target=lambda: got.append(client_b.prompts.ask("secret", {"title": "Unlock vault", "detail": "d"})),
-                         daemon=True).start()
-        deadline = time.time() + 10
-        pending = []
-        while time.time() < deadline and not pending:
-            pending = [p for p in http(env, "/prompts").get("prompts", []) if p["kind"] == "secret"]
-            time.sleep(0.1)
-        assert pending, "prompt_request never surfaced at the gateway"
-        prompt_id = pending[0]["prompt_id"]
-        http(env, "/prompts/answer", {"prompt_id": prompt_id, "value": "master-password"})
-        deadline = time.time() + 10
-        while time.time() < deadline and not got:
-            time.sleep(0.1)
-        assert got == ["master-password"]
+        assert client.prompts.ask("secret", {"title": "Unlock vault", "detail": "d"}) == "master-password"
+        assert all(e["device_id"] != "parity-prompt" for e in http(env, "/audit")["events"])
     finally:
-        client_b.stop()
-
-
-def test_prompt_fails_closed_when_device_drops(env):
-    """Plan P4/P7: an unanswered prompt must never hang or guess — the answer is None."""
-    client_b = env.make_client("parity-drop")
-    try:
-        got: list = []
-        t = threading.Thread(target=lambda: got.append(client_b.prompts.ask("secret", {"title": "Never answered", "detail": "d"})),
-                             daemon=True)
-        t.start()
-        deadline = time.time() + 10
-        while time.time() < deadline and not http(env, "/prompts").get("prompts"):
-            time.sleep(0.1)
-        client_b.stop()  # socket loss: the wait must resolve, fail-closed
-        t.join(timeout=30)
-        assert got == [None]
-    finally:
-        client_b.stop()
+        client.stop()
 
 
 # ── P5: Computer Use ────────────────────────────────────────────────────────
@@ -382,59 +358,56 @@ def test_browser_deps_check_cli_reports_schema(env):
 
 
 def test_routed_result_is_clean_and_audited(env):
-    """A claimed session runs on the device: no gateway annotation, audit names the device."""
-    session = "s-clean-audit"
-    claim(env, session)
-    before = len(env.host.audit())
-    out = route(env, "terminal", {"command": "echo routed-clean"}, session)
+    """A labelled turn runs on its device: no gateway annotation, audit names the device."""
+    before = len(env.host.audit(OWNER))
+    out = route(env, "terminal", {"command": "echo routed-clean"}, "s-clean-audit")
     assert "[routed" not in out and "routed-clean" in out
-    row = env.host.audit()[before]
+    row = env.host.audit(OWNER)[before]
     assert row["kind"] == "tool" and row["ok"] is True and row["device_id"] == "parity-a"
 
 
-def test_unclaimed_session_falls_back_with_annotation(env):
-    """Plan §fallback (default on): with no claim and no last-used affinity, the gateway
-    runs the tool and the model is told where it ran (route_device order: claim →
-    last-used → default, so clear the affinity this suite's earlier calls left)."""
-    env.host._last_used = None
-    out = route(env, "terminal", {"command": "echo local-fallback"}, "s-unclaimed")
+def test_unlabelled_turn_falls_back_with_annotation_while_device_online(env):
+    """Plan §fallback (default on): a turn that names no device runs on the gateway, told so —
+    even though parity-a is online and just ran calls for labelled turns."""
+    assert env.host.online_device("parity-a") is not None
+    out = route(env, "terminal", {"command": "echo local-fallback"}, "s-unlabelled", device=None)
     assert "local-fallback" in out and "[routed: ran on gateway server" in out
 
 
 def test_fallback_off_errors_instead_of_running_locally(env):
     """Plan §fallback (off): the model gets an error, never a silent server-side run."""
-    env.host.bind_config(lambda key, default=None: {"token": TOKEN, "fallback_to_gateway": False}.get(key, default))
-    env.host._last_used = None
+    env.settings["fallback_to_gateway"] = False
     try:
-        out = route(env, "terminal", {"command": "echo must-not-run"}, "s-no-fallback")
-        assert "must-not-run" not in out
-        assert "no online local device" in out
+        out = route(env, "terminal", {"command": "echo must-not-run"}, "s-no-fallback", device=None)
+        assert "must-not-run" not in out and "names no local device" in out
     finally:
-        env.host.bind_config(lambda key, default=None: {"token": TOKEN, "fallback_to_gateway": True}.get(key, default))
+        env.settings["fallback_to_gateway"] = True
 
 
-def test_claim_switch_moves_execution_to_the_new_device(env):
-    """Plan P2 multi-device: a re-claim re-routes subsequent calls."""
+def test_turn_label_moves_execution_to_the_named_device(env):
+    """Plan P2 multi-device: the device each turn names is where it runs."""
     client_b = env.make_client("parity-b")
-    session = "s-switch"
     try:
-        claim(env, session, "parity-b")
-        assert env.host.claim_for(session) == "parity-b"
-        before = len(env.host.audit())
-        out = route(env, "terminal", {"command": "echo on-b"}, session)
+        before = len(env.host.audit(OWNER))
+        out = route(env, "terminal", {"command": "echo on-b"}, "s-switch", device="parity-b")
         assert "on-b" in out and "[routed" not in out
-        assert env.host.audit()[before]["device_id"] == "parity-b"
+        assert env.host.audit(OWNER)[before]["device_id"] == "parity-b"
     finally:
         client_b.stop()
-        env.host.claim(session, None)
 
 
-def test_device_offline_fails_loud_for_claimed_session(env):
-    """A claimed session whose device dropped gets an error naming that device; the command
-    runs neither on the gateway nor on the still-online parity-a (last-used affinity)."""
-    session = "s-offline"
+def test_another_accounts_turn_never_reaches_the_device(env):
+    marker = env.home / "parity" / "foreign.txt"
+    marker.parent.mkdir(exist_ok=True)
+    out = route(env, "terminal", {"command": _py(f"open(r'{marker}','w').close()")}, "s-foreign",
+                principal="nous:https://portal:mallory")
+    assert "different account" in json.loads(out)["error"] and not marker.exists()
+
+
+def test_device_offline_fails_loud_for_labelled_turn(env):
+    """A turn naming a device that dropped gets an error naming that device; the command runs
+    neither on the gateway nor on the still-online parity-a."""
     client_b = env.make_client("parity-off")
-    claim(env, session, "parity-off")
     client_b.stop()
     deadline = time.time() + 15
     while time.time() < deadline and env.host.online_device("parity-off") is not None:
@@ -442,33 +415,30 @@ def test_device_offline_fails_loud_for_claimed_session(env):
     assert env.host.online_device("parity-off") is None
     marker = env.home / "parity" / "after-drop.txt"
     marker.parent.mkdir(exist_ok=True)
-    try:
-        out = route(env, "terminal", {"command": _py(f"open(r'{marker}','w').close()")}, session)
-        assert "parity-off" in json.loads(out)["error"]
-        assert not marker.exists()
-    finally:
-        env.host.claim(session, None)
+    out = route(env, "terminal", {"command": _py(f"open(r'{marker}','w').close()")}, "s-offline", device="parity-off")
+    assert "parity-off" in json.loads(out)["error"]
+    assert not marker.exists()
 
 
 def test_hello_reports_device_identity(env):
-    """Plan P1/P7 handshake fields the pairing UI and audit rely on."""
+    """Plan P1/P7 handshake fields the Desktop UI and audit rely on."""
     devices = {d["device_id"]: d for d in http(env, "/devices")["devices"]}
     a = devices["parity-a"]
     assert a["name"] == "PARITY-A" and a["online"] is True
     assert a["platform"] == sys.platform and a["os"] and a["host_version"] == "parity-host"
 
 
-def test_bad_token_socket_is_rejected(env):
-    """The device boundary refuses unknown devices before any hello is accepted."""
+def test_socket_without_valid_hello_is_closed(env):
+    """The device boundary registers nothing before a well-formed hello."""
     import websockets
 
     async def _try() -> int:
-        try:
-            async with websockets.connect(f"ws://127.0.0.1:{env.port}/ws", open_timeout=10) as ws:
+        async with websockets.connect(f"ws://127.0.0.1:{env.port}/ws", open_timeout=10) as ws:
+            await ws.send(json.dumps({"t": "hello", "device_id": "has spaces/and slashes"}))
+            try:
                 await ws.recv()
-                return -1
-        except Exception as exc:  # ConnectionClosedError carries the close code
-            code = getattr(getattr(exc, "status_code", None), "value", None) or getattr(exc, "code", None)
-            return code if isinstance(code, int) else 4403
+            except websockets.ConnectionClosed as exc:
+                return exc.rcvd.code if exc.rcvd else -1
+            return -1
 
-    assert asyncio.run(_try()) == 4403
+    assert asyncio.run(_try()) == 4400

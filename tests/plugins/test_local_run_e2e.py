@@ -1,13 +1,15 @@
 """End-to-end: gateway plugin (uvicorn) ⇄ real ToolHost client ⇄ real registry tools.
 
 The fork-plan milestone check without an Electron or a laptop: a live WS server mounted from
-``api.py``, a real ``toolhost.client`` thread dialing in, and the plugin's override handler
-routing a real ``read_file``/``terminal`` call through the socket to execute against the real
-tool implementations on this machine. The gateway fallback path (no device) is asserted too.
+``api.py`` on an auth-less loopback dashboard, a real ``toolhost.client`` thread dialing in from
+loopback (principal ``loopback``), and the plugin's override handler routing real
+``read_file``/``terminal``/``execute_code``/``process_manage`` calls through the socket for a
+turn whose client label (bound through the real core surface-turn seam) names the device. The
+device's prompts go over its local channel (a test double for the Desktop's stdio), never the
+gateway.
 """
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import json
 import os
@@ -15,6 +17,7 @@ import socket
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -23,7 +26,7 @@ from fastapi import FastAPI
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = ROOT / "plugins" / "local-run"
-TOKEN = "integration-token"
+DEVICE = "e2e-device"
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +35,14 @@ def _quarantine_safe_mode(monkeypatch):
     sets HERMES_SAFE_MODE process-wide — harmless in the real device child,
     fatal for plugin discovery in every test file that runs after this one."""
     monkeypatch.setenv("HERMES_SAFE_MODE", os.environ.get("HERMES_SAFE_MODE", ""))
+
+
+@contextmanager
+def turn(device_id: str, principal: str):
+    from gateway.session_surface import surface_turn_scope
+    with surface_turn_scope({"client": {"name": "hermes-desktop", "kind": "desktop", "device_id": device_id},
+                             "principal": principal}):
+        yield
 
 
 def _free_port() -> int:
@@ -45,35 +56,33 @@ def gateway_server(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     for key in [k for k in sys.modules if k.startswith("_hermes_localrun_")]:
         del sys.modules[key]
-    import model_tools
+    import model_tools  # the registry must exist before overrides install
 
     spec = importlib.util.spec_from_file_location("_hermes_localrun_api_e2e", PLUGIN_DIR / "api.py")
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
     host = api._host()
-    host.bind_config(lambda key, default=None: {"token": TOKEN}.get(key, default))
 
     app = FastAPI()
     app.include_router(api.router)
     port = _free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="off")
-    server = uvicorn.Server(config)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="off"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.time() + 15
     while not server.started and time.time() < deadline:
         time.sleep(0.05)
     assert server.started, "uvicorn did not start"
-    yield host, port, api
+    yield host, port
     server.should_exit = True
     thread.join(timeout=10)
     for key in [k for k in sys.modules if k.startswith("_hermes_localrun_")]:
         del sys.modules[key]
 
 
-def _install_overrides(plugin_init_spec_name="_hermes_localrun_init_e2e"):
+def _install_overrides():
     spec = importlib.util.spec_from_file_location(
-        plugin_init_spec_name, PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)])
+        "_hermes_localrun_init_e2e", PLUGIN_DIR / "__init__.py", submodule_search_locations=[str(PLUGIN_DIR)])
     module = importlib.util.module_from_spec(spec)
     module.__package__ = spec.name
     module.__path__ = [str(PLUGIN_DIR)]  # type: ignore[attr-defined]
@@ -85,10 +94,14 @@ def _install_overrides(plugin_init_spec_name="_hermes_localrun_init_e2e"):
             self.tools: dict[str, dict] = {}
 
         def get_config(self, key, default=None):
-            return {"token": TOKEN, "fallback_to_gateway": True}.get(key, default)
+            return {"fallback_to_gateway": True}.get(key, default)
 
         def has_capability(self, capability):
             return True
+
+        def turn_device(self):
+            from hermes_cli.plugin_session import turn_device
+            return turn_device()
 
         def register_tool(self, **kw):
             self.tools[kw["name"]] = kw
@@ -113,174 +126,99 @@ def _install_overrides(plugin_init_spec_name="_hermes_localrun_init_e2e"):
 
     ctx = Ctx()
     module.register(ctx)
-    return module, ctx
+    return ctx
 
 
-def test_terminal_round_trip_over_real_sockets(gateway_server, tmp_path, monkeypatch):
-    host, port, _api = gateway_server
-    _plugin, ctx = _install_overrides()
-    assert "terminal" in ctx.tools and "read_file" in ctx.tools
-
-    # Real ToolHost client on a real thread, dialing the real server.
+def _start_toolhost(host, port: int, monkeypatch):
+    """A real ToolHost (confirm=dangerous) whose local prompt channel approves and records."""
     monkeypatch.setenv("LOCALRUN_WS_URL", f"ws://127.0.0.1:{port}/ws")
-    monkeypatch.setenv("LOCALRUN_TOKEN", TOKEN)
-    monkeypatch.setenv("LOCALRUN_DEVICE_ID", "e2e-device")
+    monkeypatch.setenv("LOCALRUN_DEVICE_ID", DEVICE)
+    monkeypatch.setenv("LOCALRUN_CONFIRM", "dangerous")
     sys.path.insert(0, str(PLUGIN_DIR))
     try:
         from toolhost import client as toolhost_client
         from toolhost import config as toolhost_config
+        from toolhost.prompts import PromptBridge
     finally:
         sys.path.remove(str(PLUGIN_DIR))
 
-    cfg = toolhost_config.from_env()  # state dir = $HERMES_HOME/local-run (fixture temp)
-    client = toolhost_client.ToolhostClient(cfg)
-    client_thread = threading.Thread(target=client.run_forever, daemon=True)
-    client_thread.start()
+    asked: list[dict] = []
 
+    def local_channel(message):
+        asked.append(message)
+        if message["t"] == "prompt":
+            bridge.answer(message["id"], {"consent": True, "confirm": "once"}.get(message["kind"]))
+
+    cfg = toolhost_config.from_env()  # state dir = $HERMES_HOME/local-run (fixture temp)
+    bridge = PromptBridge(local_channel, confirm=cfg.confirm)
+    client = toolhost_client.ToolhostClient(cfg, prompts=bridge)
+    thread = threading.Thread(target=client.run_forever, daemon=True)
+    thread.start()
     deadline = time.time() + 20
-    while time.time() < deadline and not host.online_device("e2e-device"):
+    while time.time() < deadline and not host.online_device(DEVICE):
         time.sleep(0.1)
-    assert host.online_device("e2e-device") is not None, "toolhost never registered"
+    assert host.online_device(DEVICE) is not None, "toolhost never registered"
+    return client, thread, asked
+
+
+def test_labelled_turn_round_trips_over_real_sockets(gateway_server, tmp_path, monkeypatch):
+    host, port = gateway_server
+    ctx = _install_overrides()
+    client, client_thread, asked = _start_toolhost(host, port, monkeypatch)
+
+    def call(tool, args, task="e2e"):
+        return ctx.tools[tool]["handler"](args, task_id=task, session_id="session-e2e")
 
     try:
-        host.claim("session-e2e", "e2e-device")
         marker = tmp_path / "e2e-marker.txt"
         marker.write_text("hello from the laptop", encoding="utf-8")
+        with turn(DEVICE, "loopback"):
+            assert "hello from the laptop" in call("read_file", {"path": str(marker)})
 
-        payload = ctx.tools["read_file"]["handler"]({"path": str(marker)}, task_id="e2e", session_id="session-e2e")
-        assert "hello from the laptop" in payload
+            parsed = json.loads(call("terminal", {"command": "echo toolhost-e2e-ok"}))
+            assert parsed["exit_code"] == 0 and "toolhost-e2e-ok" in parsed["output"]
 
-        out = ctx.tools["terminal"]["handler"](
-            {"command": "echo toolhost-e2e-ok"}, task_id="e2e", session_id="session-e2e")
-        parsed = json.loads(out)
-        assert parsed["exit_code"] == 0 and "toolhost-e2e-ok" in parsed["output"]
+            # execute_code always asks for whole-script consent, over the LOCAL channel.
+            assert "42" in call("execute_code", {"code": "print(6 * 7)"})
+            assert any(m["t"] == "prompt" and m["kind"] == "consent" for m in asked)
 
-        # Code-execution group round-trips on the same channel.
-        code = ctx.tools["execute_code"]["handler"](
-            {"code": "print(6 * 7)"}, task_id="e2e", session_id="session-e2e")
-        assert "42" in code
+            bg_cmd = "sleep 30" if sys.platform != "win32" else "ping -n 30 127.0.0.1"
+            bg = json.loads(call("terminal", {"command": bg_cmd, "background": True}))
+            proc_id = bg.get("session_id") or bg.get("process", {}).get("session_id") or ""
+            assert proc_id, f"background spawn returned no session id: {bg}"
+            poll = json.loads(call("process_manage", {"action": "poll", "session_id": proc_id}))
+            assert poll.get("status") in {"running", "exited"}
+            kill = json.loads(call("process_manage", {"action": "kill", "session_id": proc_id}))
+            assert kill.get("ok") is not False
 
-        # Process group: background terminal + process_manage on the device's registry.
-        bg_cmd = "sleep 30" if sys.platform != "win32" else "ping -n 30 127.0.0.1"
-        bg_raw = ctx.tools["terminal"]["handler"](
-            {"command": bg_cmd, "background": True}, task_id="e2e", session_id="session-e2e")
-        bg = json.loads(bg_raw)
-        proc_id = bg.get("session_id") or bg.get("process", {}).get("session_id") or ""
-        assert proc_id, f"background spawn returned no session id: {bg_raw[:200]}"
-        poll = json.loads(ctx.tools["process_manage"]["handler"](
-            {"action": "poll", "session_id": proc_id}, task_id="e2e", session_id="session-e2e"))
-        assert poll.get("status") in {"running", "exited"}
-        kill = json.loads(ctx.tools["process_manage"]["handler"](
-            {"action": "kill", "session_id": proc_id}, task_id="e2e", session_id="session-e2e"))
-        assert kill.get("ok", True) is True and "error" not in kill or kill.get("ok") is not False
+        assert any(a["device_id"] == DEVICE and a["ok"] for a in host.audit("loopback") if a["kind"] == "tool")
+        assert all(e["kind"] != "prompt_request" for e in host.events("loopback"))  # prompts stayed local
 
-        audit = [a for a in host.audit() if a.get("kind") == "tool"]
-        assert any(a["device_id"] == "e2e-device" and a["ok"] for a in audit)
-
-        # No claim for another session: last-used routing reaches the same device.
-        out2 = ctx.tools["terminal"]["handler"]({"command": "echo second"}, task_id="e2e2", session_id="other")
-        assert "second" in json.loads(out2)["output"]
+        # A turn that names no device never reaches the online laptop.
+        out = call("terminal", {"command": "echo unlabelled"}, task="e2e2")
+        assert out.rstrip().endswith("ran on gateway server — this turn names no local device]")
+        # Another account's turn naming this device fails loud.
+        with turn(DEVICE, "nous:https://portal:mallory"):
+            assert "different account" in json.loads(call("terminal", {"command": "echo x"}))["error"]
     finally:
         client.stop()
         client_thread.join(timeout=10)
 
     deadline = time.time() + 10
-    while time.time() < deadline and host.online_device("e2e-device") is not None:
+    while time.time() < deadline and host.online_device(DEVICE) is not None:
         time.sleep(0.1)
-    # Device gone → the claimed session fails loudly naming its device; nothing runs anywhere.
-    marker = tmp_path / "must-not-exist.txt"
-    write = f'"{sys.executable}" -c "open(r\'{marker}\', \'w\').close()"'
-    out3 = ctx.tools["terminal"]["handler"]({"command": write}, task_id="e2e3", session_id="session-e2e")
-    assert "e2e-device" in json.loads(out3)["error"] and not marker.exists()
-    # An unclaimed session falls back to the gateway, annotated, and the SAME real tool answers.
-    out4 = ctx.tools["terminal"]["handler"]({"command": "echo fallback"}, task_id="e2e4", session_id="unclaimed")
-    assert out4.rstrip().endswith("ran on gateway server — no online local device for this session]")
+    # Device gone → the labelled turn fails loudly naming its device; nothing runs anywhere.
+    gone = tmp_path / "must-not-exist.txt"
+    with turn(DEVICE, "loopback"):
+        out3 = call("terminal", {"command": f'"{sys.executable}" -c "open(r\'{gone}\', \'w\').close()"'}, task="e2e3")
+    assert DEVICE in json.loads(out3)["error"] and not gone.exists()
+    out4 = call("terminal", {"command": "echo fallback"}, task="e2e4")
     assert "fallback" in json.loads(out4.split("\n[routed")[0])["output"]
 
 
 def test_fallback_without_any_device(gateway_server):
-    _plugin, ctx = _install_overrides()
+    ctx = _install_overrides()
     out = ctx.tools["terminal"]["handler"]({"command": "echo server-side"}, task_id="t", session_id="lonely")
     body, note = out.split("\n[routed")
     assert "ran on gateway server" in note
     assert "server-side" in json.loads(body)["output"]
-
-
-def _http(port: int, path: str, payload: dict | None = None):
-    """One JSON request against the live uvicorn (GET when payload is None)."""
-    import urllib.request
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
-                                 headers={"content-type": "application/json"},
-                                 method="POST" if data else "GET")
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read())
-
-
-def test_vault_prompt_round_trip_over_real_sockets(gateway_server, monkeypatch):
-    """Device handler asks through the PromptBridge → event frame → GET /prompts shows it
-    → pane POSTs /prompts/answer → prompt_answer frame resolves the device's wait. The
-    whole P4 vault/dialog UX with real sockets on both ends and no Electron."""
-    host, port, api = gateway_server
-    monkeypatch.setenv("LOCALRUN_WS_URL", f"ws://127.0.0.1:{port}/ws")
-    monkeypatch.setenv("LOCALRUN_TOKEN", TOKEN)
-    monkeypatch.setenv("LOCALRUN_DEVICE_ID", "prompt-device")
-    sys.path.insert(0, str(PLUGIN_DIR))
-    try:
-        from toolhost import client as toolhost_client
-        from toolhost import config as toolhost_config
-    finally:
-        sys.path.remove(str(PLUGIN_DIR))
-
-    # A device-side tool that asks the human, exactly like browser_vault's unlock path.
-    import model_tools
-    from tools.registry import registry
-
-    def _ask(args, **kw):
-        from agent.vault_backends import unlock as vault_unlock
-        code_cb = vault_unlock.get_code_prompt_callback()
-        return json.dumps({"asked": code_cb is not None,
-                           "code": code_cb("example.test", "sms") if code_cb else None})
-
-    registry.register(name="lrtest_prompt", toolset="lrtest",
-                      schema={"name": "lrtest_prompt", "description": "asks"}, handler=_ask)
-    client = toolhost_client.ToolhostClient(toolhost_config.from_env())
-    client_thread = threading.Thread(target=client.run_forever, daemon=True)
-    client_thread.start()
-    try:
-        deadline = time.time() + 20
-        while time.time() < deadline and host.online_device("prompt-device") is None:
-            time.sleep(0.1)
-        device = host.online_device("prompt-device")
-        assert device is not None, "toolhost never registered"
-
-        api._load_pinned("protocol")  # register()'s order: bus's fallback resolves it from sys.modules
-        bus = api._load_pinned("bus")
-        outcome: dict = {}
-        caller = threading.Thread(
-            target=lambda: outcome.update(
-                bus.dispatch_tool(host, device, "lrtest_prompt", {}, task_id="pt", session_id="prompt-session")),
-            daemon=True)
-        caller.start()
-
-        prompt = None
-        deadline = time.time() + 15
-        while prompt is None:
-            if time.time() > deadline:
-                raise AssertionError(f"prompt never surfaced: {outcome}")
-            time.sleep(0.1)
-            rows = _http(port, "/prompts")["prompts"]
-            prompt = next((r for r in rows if r["kind"] == "text"), None)
-        assert prompt["prompt_kind"] == "text" and prompt["title"] == "Code for example.test"
-
-        answered = _http(port, "/prompts/answer", {"prompt_id": prompt["prompt_id"], "value": "424242"})
-        assert answered["ok"] is True
-        caller.join(timeout=15)
-        assert outcome.get("ok") is True, outcome
-        assert json.loads(outcome["payload"]) == {"asked": True, "code": "424242"}
-        # The pane polling again sees a clean board; answering twice is a 404-class no-op.
-        assert _http(port, "/prompts")["prompts"] == []
-    finally:
-        registry.deregister("lrtest_prompt")
-        client.stop()
-        client_thread.join(timeout=10)

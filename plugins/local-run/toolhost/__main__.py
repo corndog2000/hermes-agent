@@ -1,13 +1,18 @@
 """``python -m toolhost`` — env config → ToolhostClient → serve forever.
 
-Environment: ``LOCALRUN_WS_URL`` (required), ``LOCALRUN_TOKEN`` (secret),
+Environment (set per spawn by Hermes Desktop): ``LOCALRUN_WS_URL`` (required;
+wss:// or https://, cleartext only to a loopback host), ``LOCALRUN_WS_HEADERS``
+(JSON object of the primary connection's handshake headers),
+``LOCALRUN_WS_TICKET`` (optional single-use WS ticket, sent as a subprotocol),
 ``LOCALRUN_DEVICE_ID`` (else persisted under the state dir),
-``LOCALRUN_DEVICE_NAME`` (else the hostname), ``LOCALRUN_WS_HEADERS``
-(JSON object of extra handshake headers from the app's remote connection),
-``LOCALRUN_TRANSPORT`` (ws | poll | auto, default auto). The credential-bearing
-variables are removed from the environment once read, so tool children never
-inherit them. SIGTERM/SIGINT stop the client gracefully (close the socket,
-shut the worker pool down, exit 0).
+``LOCALRUN_DEVICE_NAME`` (else the hostname), ``LOCALRUN_TRANSPORT`` (ws | poll
+| auto, default auto), ``LOCALRUN_CONFIRM`` (dangerous | changes | all, default
+changes: which calls ask this machine's user first) and ``LOCALRUN_PROMPT_NONCE``
+(32 hex chars: opens the local prompt channel on stdin/stdout; without it every
+prompt is declined). The credential-bearing variables and the nonce are removed
+from the environment once read, so tool children never inherit them.
+SIGTERM/SIGINT stop the client gracefully (close the socket, shut the worker
+pool down, exit 0).
 
 Subcommands: ``deps check|install`` (browser dependencies) and
 ``computer-use check|install|grant`` (Computer-Use onboarding) answer the
@@ -18,7 +23,7 @@ from __future__ import annotations
 import logging
 import signal
 import sys
-from typing import Any, Optional
+from typing import Any, Optional, TextIO
 
 logger = logging.getLogger("toolhost")
 
@@ -40,7 +45,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         from .computer_use_deps import run as run_computer_use
         return run_computer_use(argv[1:])
 
-    state: dict[str, Any] = {"client": None, "stop": False}
+    state: dict[str, Any] = {"client": None, "prompts": None, "stop": False}
 
     def _handle_signal(signum: int, _frame) -> None:
         # Signal handlers run on the main thread between bytecodes; stop() is
@@ -62,10 +67,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 def _serve(state: dict[str, Any]) -> int:
+    from .channel import isolate_stdio, pop_nonce
     from .client import AUTH_EXIT_CODE
     from .config import ConfigError, from_env, log_config, scrub_secret_env
     from .dispatch import disable_plugin_loading
 
+    nonce = pop_nonce()
+    # With a local channel, stdout carries channel lines only: take the real stdio before any
+    # import can print, and give fds 0/1 to the null device and stderr.
+    streams = isolate_stdio() if nonce is not None else None
     # Kill plugin loading before anything can lazily discover: the ToolHost executes
     # built-in tools only (see dispatch.disable_plugin_loading for why).
     disable_plugin_loading()
@@ -78,6 +88,7 @@ def _serve(state: dict[str, Any]) -> int:
     finally:
         scrub_secret_env()
     log_config(config)
+    state["prompts"] = _prompt_bridge(nonce, streams, config.confirm)
     _recover_processes()
 
     exit_code = _run_client(config, "poll" if config.transport == "poll" else "ws", state)
@@ -99,6 +110,21 @@ def _serve(state: dict[str, Any]) -> int:
     return AUTH_EXIT_CODE if exit_code is None else exit_code
 
 
+def _prompt_bridge(nonce: Optional[str], streams: Optional[tuple[TextIO, TextIO]], confirm: str):
+    """The device's prompt bridge, on the Desktop's local channel when this spawn has one."""
+    from .channel import LocalChannel
+    from .prompts import PromptBridge
+
+    if nonce is None or streams is None:
+        print("toolhost: no local prompt channel; every prompt will be declined", file=sys.stderr)
+        return PromptBridge(None, confirm=confirm)
+    reader, writer = streams
+    channel = LocalChannel(nonce, writer, reader)
+    bridge = PromptBridge(channel.send, confirm=confirm)
+    channel.start(bridge.answer, bridge.fail_all)
+    return bridge
+
+
 def _run_client(config, kind: str, state: dict[str, Any]) -> Optional[int]:
     """Serve on one transport; the exit code, or None when the WS upgrade was refused."""
     from . import __version__
@@ -108,9 +134,9 @@ def _run_client(config, kind: str, state: dict[str, Any]) -> Optional[int]:
         return 0
     if kind == "poll":
         from .poll_client import PollClient
-        client = PollClient(config, host_version=__version__)
+        client = PollClient(config, prompts=state["prompts"], host_version=__version__)
     else:
-        client = ToolhostClient(config, host_version=__version__)
+        client = ToolhostClient(config, prompts=state["prompts"], host_version=__version__)
     state["client"] = client
     if state["stop"]:  # the signal landed while the client was being built
         return 0
@@ -130,7 +156,7 @@ def _recover_processes() -> None:
     """Re-adopt background processes an earlier ToolHost child left running (their
     checkpoint lives under HERMES_HOME), so the first ``hello`` declares them and
     ``process_manage`` still reaches them, as the gateway does at startup. With a
-    ticketed URL every dropped socket ends the child, so this runs on every respawn."""
+    ticket every dropped socket ends the child, so this runs on every respawn."""
     from tools.process_registry import process_registry
 
     try:

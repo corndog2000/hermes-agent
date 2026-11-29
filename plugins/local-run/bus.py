@@ -37,20 +37,23 @@ TOOL_TIMEOUTS: dict[str, float] = {
     "search_files": 180.0,
     "execute_code": 600.0,
     "browser_exec": 900.0,
-    # Vault fills can park on a pane prompt (≤300s device-side wait) plus the page work.
+    # Vault fills can park on a local Desktop prompt (≤300s device-side wait) plus the page work.
     "browser_vault": 360.0,
     "browser_dialog": 60.0,
     "browser_cdp": 330.0,
     "computer_use": 300.0,
 }
 SEND_TIMEOUT_SECS = 15.0
+# The device asks its user before a call under its confirmation policy (a confirm, then possibly
+# a consent; each wait capped at 300s, fail closed) with the handler's timeout paused: the
+# gateway waits that long on top.
+CONFIRM_WAIT_MAX_SECS = 2 * 300.0
 # How often a waiting worker checks its interrupt flag and the device's liveness.
 WAIT_SLICE_SECS = 0.25
 
 
 class DeviceUnavailable(RuntimeError):
-    """The call was never delivered (device offline, loop gone, send refused); the caller
-    decides fallback vs error."""
+    """The call was never delivered (device offline, loop gone, send refused): it ran nowhere."""
 
 
 class DeliveryUnknown(RuntimeError):
@@ -78,7 +81,7 @@ def dispatch_tool(host: LocalRunHost, device: Device, tool: str, args: dict[str,
     except FrameError as exc:
         return {"ok": False, "error": f"local-run: {tool} call cannot be sent: {exc}"}
     future: ThreadFuture[dict[str, Any]] = ThreadFuture()
-    if not host.register_pending(call_id, device.device_id, future):
+    if not host.register_pending(call_id, device, future):
         raise DeviceUnavailable(f"device {device.device_id} is offline")
     start = time.monotonic()
     try:
@@ -86,10 +89,9 @@ def dispatch_tool(host: LocalRunHost, device: Device, tool: str, args: dict[str,
     except BaseException:
         host.remove_pending(call_id)
         raise
-    result = _await_result(host, device, call_id, future, tool, frame["timeout_secs"] + SEND_TIMEOUT_SECS)
-    host.audit_tool(tool, device.device_id, bool(result.get("ok")), int((time.monotonic() - start) * 1000))
-    if result.get("ok"):
-        host.note_used(device.device_id)
+    result = _await_result(host, device, call_id, future, tool,
+                           frame["timeout_secs"] + CONFIRM_WAIT_MAX_SECS + SEND_TIMEOUT_SECS)
+    host.audit_tool(tool, device, bool(result.get("ok")), int((time.monotonic() - start) * 1000))
     return result
 
 
@@ -97,8 +99,8 @@ def _send(host: LocalRunHost, device: Device, frame_json: str) -> None:
     if device.transport == "poll":
         try:
             host.enqueue_poll_frame(device.device_id, frame_json)
-        except KeyError as exc:
-            raise DeviceUnavailable(f"device {device.device_id} went offline before the call was sent") from exc
+        except LookupError as exc:
+            raise DeviceUnavailable(f"device {device.device_id} cannot take the call: {exc}") from exc
         return
     try:
         sent = asyncio.run_coroutine_threadsafe(device.ws.send_text(frame_json), device.loop)
@@ -144,5 +146,5 @@ def _send_cancel(host: LocalRunHost, device: Device, call_id: str) -> None:
             host.enqueue_poll_frame(device.device_id, frame_json)
         elif device.loop is not None and not device.loop.is_closed():
             asyncio.run_coroutine_threadsafe(device.ws.send_text(frame_json), device.loop)
-    except (KeyError, RuntimeError):
+    except (LookupError, RuntimeError):
         pass

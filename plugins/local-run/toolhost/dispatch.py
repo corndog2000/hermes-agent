@@ -8,24 +8,30 @@ already handled by discovery itself (it logs and continues per module).
 
 Each call runs on the dispatcher's worker pool through ``registry.dispatch``, the
 same argument checks, async bridging and result normalization an in-process call
-gets. When the gateway stops waiting for a call (a ``cancel`` frame after the
-user's /stop, or the call's own ``timeout_secs``), the call is withdrawn: a
-queued one never starts, and a running one gets its worker thread's interrupt
-flag (``tools.interrupt``), the same signal a local /stop sends and the
-long-running tools poll.
+gets. Only the tools the local-run plugin overrides are served
+(``policy.SERVED_TOOLS``); any other name is refused. When the gateway stops
+waiting for a call (a ``cancel`` frame after the user's /stop, or the call's own
+``timeout_secs``), the call is withdrawn: a queued one never starts, and a running
+one gets its worker thread's interrupt flag (``tools.interrupt``), the same signal
+a local /stop sends and the long-running tools poll. ``timeout_secs`` bounds the
+handler's own time: the clock stops while a local prompt waits for the user
+(:func:`handler_clock_paused`).
 """
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import importlib
 import json
 import logging
 import math
 import os
 import threading
-from typing import Any, Callable, Optional
+import time
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from ._codec import MAX_FRAME_BYTES, build_error, build_result
+from .policy import SERVED_TOOLS
 
 logger = logging.getLogger("toolhost")
 
@@ -48,7 +54,9 @@ _discovery_lock = threading.Lock()
 _discovery_state: Optional[str] = None  # "model_tools" | "per-module" once attempted
 _plugin_loading_disabled = False
 
-Gate = Callable[[Callable[[], Any]], Any]
+# gate(call_frame, invoke) wraps the handler invocation on the worker thread.
+Gate = Callable[[dict, Callable[[], Any]], Any]
+_running = threading.local()  # the _Call the current worker thread executes
 
 
 def disable_plugin_loading() -> None:
@@ -153,23 +161,48 @@ def _result_frame(call_id: str, name: str, payload: Any, cap: Any) -> dict:
 
 
 class _Call:
-    """One submitted call: its future and, while a worker runs it, that worker's thread id."""
+    """One submitted call: its future, while a worker runs it that worker's thread id, and the
+    time its handler clock spent stopped for local prompts."""
 
-    __slots__ = ("future", "thread_id", "withdrawn")
+    __slots__ = ("future", "pause_started", "paused_secs", "thread_id", "withdrawn")
 
     def __init__(self) -> None:
         self.future: Optional[concurrent.futures.Future] = None
         self.thread_id: Optional[int] = None
         self.withdrawn = False
+        self.paused_secs = 0.0
+        self.pause_started: Optional[float] = None
+
+    def paused(self, now: float) -> float:
+        started = self.pause_started
+        return self.paused_secs + (now - started if started is not None else 0.0)
+
+
+@contextlib.contextmanager
+def handler_clock_paused() -> Iterator[None]:
+    """Stop the current call's ``timeout_secs`` clock while the user answers a prompt. Outside a
+    dispatched call (or nested inside a pause) it does nothing."""
+    record: Optional[_Call] = getattr(_running, "record", None)
+    if record is None or record.pause_started is not None:
+        yield
+        return
+    record.pause_started = time.monotonic()
+    try:
+        yield
+    finally:
+        record.paused_secs += time.monotonic() - record.pause_started
+        record.pause_started = None
 
 
 class ToolDispatcher:
     """Dispatches ``call`` frames onto the process-wide tool registry."""
 
-    def __init__(self, max_workers: int = 4, ensure_tools: bool = True):
+    def __init__(self, max_workers: int = 4, ensure_tools: bool = True,
+                 served_tools: Iterable[str] = SERVED_TOOLS):
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="toolhost-worker")
         self.max_workers = max_workers
+        self._served = frozenset(served_tools)
         self._lock = threading.Lock()
         self._calls: dict[str, _Call] = {}
         if ensure_tools:
@@ -208,15 +241,19 @@ class ToolDispatcher:
         ``cancel`` read right after its ``call`` always finds the call registered.
 
         ``send_chunk(call_id, data)`` reaches handlers that declare a ``send_chunk``
-        kwarg. ``gate(invoke)`` wraps the handler invocation on the worker thread (the
-        prompt bridge installs its per-thread human surface there).
+        kwarg. ``gate(call, invoke)`` wraps the handler invocation on the worker thread (the
+        prompt bridge applies the device's confirm policy and installs its per-thread human
+        surface there).
         """
         from tools.registry import registry
 
         call_id = call.get("id") if isinstance(call.get("id"), str) else ""
         name = call.get("tool")
         args = call.get("args") if isinstance(call.get("args"), dict) else {}
-        entry = registry.get_entry(name) if isinstance(name, str) and name else None
+        if name not in self._served:
+            error = build_error(call_id, f"toolhost: {name!r} is not a tool this device serves")
+            return lambda: error
+        entry = registry.get_entry(name)
         if entry is None:
             error = build_error(call_id, f"toolhost: unknown tool: {name!r}")
             return lambda: error
@@ -231,11 +268,11 @@ class ToolDispatcher:
         record = _Call()
         with self._lock:
             self._calls[call_id] = record
-            record.future = self._executor.submit(self._execute, record, gate, invoke)
+            record.future = self._executor.submit(self._execute, record, call, gate, invoke)
         timeout = _timeout_secs(call.get("timeout_secs"))
         return lambda: self._await(call_id, name, record, timeout, entry.max_result_size_chars)
 
-    def _execute(self, record: _Call, gate: Optional[Gate], invoke: Callable[[], Any]) -> Any:
+    def _execute(self, record: _Call, call: dict, gate: Optional[Gate], invoke: Callable[[], Any]) -> Any:
         from tools.interrupt import set_interrupt
 
         thread_id = threading.get_ident()
@@ -243,16 +280,35 @@ class ToolDispatcher:
             record.thread_id = thread_id
             if record.withdrawn:  # cancelled between dequeue and this line
                 set_interrupt(True, thread_id)
+        _running.record = record
         try:
-            return gate(invoke) if gate is not None else invoke()
+            return gate(call, invoke) if gate is not None else invoke()
         finally:
+            _running.record = None
             with self._lock:
                 record.thread_id = None
                 set_interrupt(False, thread_id)
 
+    @staticmethod
+    def _outcome(record: _Call, timeout: Optional[float]) -> Any:
+        """The handler's outcome; raises TimeoutError once it ran *timeout* seconds of its own
+        (prompt waits not counted)."""
+        if timeout is None:
+            return record.future.result()
+        started = time.monotonic()
+        while True:
+            now = time.monotonic()
+            remaining = started + timeout + record.paused(now) - now
+            if remaining <= 0 and record.pause_started is None:
+                raise concurrent.futures.TimeoutError()
+            try:
+                return record.future.result(timeout=max(remaining, 0.05))
+            except concurrent.futures.TimeoutError:
+                continue
+
     def _await(self, call_id: str, name: str, record: _Call, timeout: Optional[float], cap: Any) -> dict:
         try:
-            payload = record.future.result(timeout=timeout)
+            payload = self._outcome(record, timeout)
         except concurrent.futures.TimeoutError:
             self.cancel(call_id)
             return build_error(call_id, f"toolhost: {name} timed out after {timeout:g}s")

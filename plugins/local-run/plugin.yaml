@@ -1,6 +1,6 @@
 name: local-run
 version: 2.0.0
-description: "Execute agent tools on a paired laptop instead of the gateway machine. Overrides terminal/process, file, code-execution, browser and computer-use built-ins and RPCs them over a dial-out WebSocket (or HTTPS long-poll) to a headless Hermes ToolHost (the Hermes Desktop app supervises it). A session claimed to a device runs there or fails loudly; unclaimed sessions with no online device fall back to gateway execution, annotated. Devices authenticate with a shared bearer token or the dashboard's own credential."
+description: "Execute agent tools on the user's own laptop instead of the gateway machine. Overrides terminal/process, file, code-execution, browser and computer-use built-ins and RPCs them over a dial-out WebSocket (or HTTPS long-poll) to a headless Hermes ToolHost supervised by Hermes Desktop. A turn reaches a device only when its client names that device and the turn's authenticated account registered it; other turns run on the gateway, annotated. Devices are admitted by the dashboard's own auth, and every confirmation prompt is answered locally on the device."
 author: "@joesc (fork), NousResearch (plugin API)"
 kind: standalone
 api: api.py
@@ -22,6 +22,4 @@ provides_tools:
   - browser_cdp
   - computer_use
 config_keys:
-  - plugins.entries.local-run.settings.token
-  - plugins.entries.local-run.settings.default_device
   - plugins.entries.local-run.settings.fallback_to_gateway

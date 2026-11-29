@@ -18,6 +18,10 @@ from pathlib import Path
 import pytest
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "local-run"
+# The fake tools these tests register (plus one never registered), served in place of the overrides.
+SERVED = frozenset({"lrtest_echo", "lrtest_slow", "lrtest_busy", "lrtest_write", "lrtest_async",
+                    "lrtest_big", "lrtest_shot", "lrtest_huge", "lrtest_chunky", "lrtest_next",
+                    "lrtest_prompting", "lrtest_missing"})
 
 
 @pytest.fixture()
@@ -37,7 +41,7 @@ def dispatcher(toolhost):
     from tools.registry import registry
     from toolhost.dispatch import ToolDispatcher
 
-    d = ToolDispatcher(ensure_tools=False)
+    d = ToolDispatcher(ensure_tools=False, served_tools=SERVED)
     yield d, registry
     d.shutdown()
 
@@ -94,9 +98,33 @@ def test_dispatch_echo_result_with_kwargs_passthrough(dispatcher, register):
 
 def test_dispatch_unknown_tool(dispatcher):
     d, _ = dispatcher
-    result = d.run({"id": "c2", "tool": "definitely_not_a_tool", "args": {}})
+    result = d.run({"id": "c2", "tool": "lrtest_missing", "args": {}})
     assert result["t"] == "result" and result["ok"] is False
     assert "unknown tool" in result["error"]
+
+
+def test_dispatch_refuses_tools_it_does_not_serve(dispatcher, register):
+    d, _ = dispatcher
+    register("lrtest_unserved", lambda args, **kw: "ran")
+    result = d.run({"id": "c2b", "tool": "lrtest_unserved", "args": {}, "timeout_secs": 30})
+    assert result == {"t": "result", "id": "c2b", "ok": False,
+                      "error": "toolhost: 'lrtest_unserved' is not a tool this device serves"}
+
+
+def test_prompt_waits_do_not_count_against_the_call_timeout(dispatcher, register):
+    """A user reading a confirm prompt must not time the call out: timeout_secs bounds the handler."""
+    from toolhost.dispatch import handler_clock_paused
+
+    d, _ = dispatcher
+
+    def handler(args, **kw):
+        with handler_clock_paused():
+            time.sleep(0.8)  # health: allow HX013 -- the paused wait IS the behaviour under test
+        return "answered"
+
+    register("lrtest_prompting", handler)
+    result = d.run({"id": "p1", "tool": "lrtest_prompting", "args": {}, "timeout_secs": 0.3})
+    assert result["ok"] is True and result["payload"] == "answered"
 
 
 def test_dispatch_timeout(dispatcher, register):
@@ -116,7 +144,7 @@ def test_timed_out_call_still_queued_never_runs(toolhost, register):
     effect after a failure report (and again on the agent's retry)."""
     from toolhost.dispatch import ToolDispatcher
 
-    d = ToolDispatcher(max_workers=1, ensure_tools=False)
+    d = ToolDispatcher(max_workers=1, ensure_tools=False, served_tools=SERVED)
     handler, started, release, _seen = _blocker()
     executed: list = []
     register("lrtest_busy", handler)
@@ -212,7 +240,7 @@ def test_cancel_interrupts_the_running_handler(dispatcher, register):
 def test_cancel_of_a_queued_call_means_it_never_runs(toolhost, register):
     from toolhost.dispatch import ToolDispatcher
 
-    d = ToolDispatcher(max_workers=1, ensure_tools=False)
+    d = ToolDispatcher(max_workers=1, ensure_tools=False, served_tools=SERVED)
     handler, started, release, _seen = _blocker()
     executed: list = []
     register("lrtest_busy", handler)

@@ -1,10 +1,11 @@
 """Persistent dial-out WebSocket client: gateway ``call`` frames → local registry.
 
 The device never listens; it dials the gateway (``LOCALRUN_WS_URL``), registers
-with ``hello``, then serves ``call`` / ``cancel`` / ``prompt_answer`` / ``ping``
-frames until the socket dies, and reconnects with capped exponential backoff.
-All frames go through ``_codec`` (the shared ``protocol.py``), so both peers
-validate the same envelope.
+with ``hello``, then serves ``call`` / ``cancel`` / ``ping`` frames until the
+socket dies, and reconnects with capped exponential backoff. A spawn's single-use
+ticket rides the ``hermes-gateway-ticket.`` subprotocol. All frames go through
+``_codec`` (the shared ``protocol.py``), so both peers validate the same envelope.
+Prompts never ride this socket: they go to the local Desktop (``prompts``).
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from ._codec import (
     MAX_FRAME_BYTES, FrameError, build_chunk, build_hello, decode_frame,
     encode_frame, frame_from_gateway,
 )
-from .config import HostConfig, redact_url
+from .config import HostConfig
 from .dispatch import ToolDispatcher
 from .process_relay import ProcessNotificationRelay, live_process_ids
 from .prompts import PromptBridge
@@ -39,13 +40,15 @@ HELLO_OK_TIMEOUT_SECONDS = 10.0
 # is a black hole (half-open TCP), so drop it and reconnect.
 INBOUND_DEAD_SECONDS = 60.0
 MAX_SENDERS = 4
-# Handshake refusals the retry loop can never fix: the bearer/token or the
+# Handshake refusals the retry loop can never fix: the session credential or the
 # single-use remote ticket this process was spawned with is spent or wrong.
 # The child exits with EX_TEMPFAIL so the Desktop supervisor respawns it —
 # the fresh spawn re-evaluates the bridge env (a remote OAuth gateway mints a
 # fresh ticket per spawn).
 AUTH_REFUSAL_STATUSES = frozenset({401, 403})
 AUTH_EXIT_CODE = 75
+GATEWAY_WS_PROTOCOL = "hermes-gateway-v1"
+GATEWAY_WS_TICKET_PREFIX = "hermes-gateway-ticket."
 
 
 class AuthRejected(RuntimeError):
@@ -112,6 +115,7 @@ class ToolhostClient:
 
     def __init__(self, config: HostConfig, *,
                  dispatcher: Optional[ToolDispatcher] = None,
+                 prompts: Optional[PromptBridge] = None,
                  host_version: str = ""):
         self.config = config
         self.dispatcher = dispatcher or ToolDispatcher(max_workers=MAX_SENDERS)
@@ -121,7 +125,8 @@ class ToolhostClient:
         self._ws = None
         self._wake: Optional[asyncio.Event] = None
         self._relay = ProcessNotificationRelay(self._send_from_thread)
-        self.prompts = PromptBridge(self._send_from_thread)
+        # Without a local channel (not spawned by the Desktop) every prompt fails closed.
+        self.prompts = prompts or PromptBridge(None, confirm=config.confirm)
         self._call_tasks: set[asyncio.Task] = set()
 
     # ---- lifecycle ----------------------------------------------------
@@ -162,13 +167,12 @@ class ToolhostClient:
     async def _run(self) -> None:
         self._wake = asyncio.Event()
         attempt = 0
-        # A ?ticket= URL carries single-use gateway auth minted for THIS spawn: the
-        # first dial consumes it, so every later in-process retry would present a
-        # spent ticket and draw a 403 (the gateway's ticket middleware, which the
-        # reverse proxy relabels with its own Server header). Fail to the supervisor
-        # instead — exit 75 makes it mint a fresh ticket and respawn. Unticketed
-        # dials (direct/LAN URLs) keep the backoff loop: nothing to re-mint.
-        ticketed = "ticket=" in self.config.ws_url
+        # A ticket is single-use gateway auth minted for THIS spawn: the first dial
+        # consumes it, so every later in-process retry would present a spent ticket
+        # and draw a 403. Fail to the supervisor instead — exit 75 makes it mint a
+        # fresh ticket and respawn. Unticketed dials (loopback/LAN, header auth) keep
+        # the backoff loop: nothing to re-mint.
+        ticketed = bool(self.config.ws_ticket)
         while not self._stopping:
             try:
                 await self._session()
@@ -205,21 +209,17 @@ class ToolhostClient:
 
     async def _session(self) -> None:
         headers = list((self.config.ws_headers or {}).items())
-        if not any(str(name).lower() == "authorization" for name, _ in headers):
-            headers.append(("Authorization", f"Bearer {self.config.token}"))
-        elif self.config.token:
-            # The remote session's Authorization already rides the proxy/gateway
-            # auth layer; the plugin-layer token keeps its dedicated header slot
-            # (api._authorize prefers x-local-run-token over the bearer).
-            headers.append(("x-local-run-token", self.config.token))
-        if self.config.ws_headers:
+        if headers:
             logger.info("dialing with %d bridge header(s): %s",
-                        len(self.config.ws_headers), ", ".join(sorted(self.config.ws_headers)))
-        logger.info("connecting to %s as %s", redact_url(self.config.ws_url), self.config.device_id)
+                        len(headers), ", ".join(sorted(name for name, _ in headers)))
+        subprotocols = ([GATEWAY_WS_PROTOCOL, GATEWAY_WS_TICKET_PREFIX + self.config.ws_ticket]
+                        if self.config.ws_ticket else None)
+        logger.info("connecting to %s as %s", self.config.ws_url, self.config.device_id)
         try:
             ws_ctx = await connect(
                 self.config.ws_url,
                 additional_headers=headers,
+                subprotocols=subprotocols,
                 open_timeout=HELLO_OK_TIMEOUT_SECONDS,
                 max_size=MAX_FRAME_BYTES,
                 # The gateway owns keepalive (application-level ping frames).
@@ -249,8 +249,8 @@ class ToolhostClient:
             finally:
                 self._ws = None
                 self._relay.stop()
-                # Nobody on the far side can answer now: fail every open prompt closed
-                # instead of leaving its worker parked until the wait timeout.
+                # The call results can no longer be delivered: fail every open prompt closed
+                # instead of letting an answer run a call nobody waits for.
                 self.prompts.fail_all()
 
     async def _handshake(self, ws) -> None:
@@ -300,9 +300,6 @@ class ToolhostClient:
     async def _on_ping(self, ws, frame: dict[str, Any]) -> None:
         await ws.send(encode_frame({"t": "pong"}))
 
-    async def _on_prompt_answer(self, ws, frame: dict[str, Any]) -> None:
-        self.prompts.answer(frame.get("id") or "", frame.get("value"))
-
     async def _on_call(self, ws, frame: dict[str, Any]) -> None:
         loop = asyncio.get_running_loop()
 
@@ -322,8 +319,7 @@ class ToolhostClient:
         self.dispatcher.cancel(frame["id"])
         logger.info("cancel %s", frame["id"])
 
-    _FRAME_HANDLERS = {"ping": _on_ping, "prompt_answer": _on_prompt_answer,
-                       "call": _on_call, "cancel": _on_cancel}
+    _FRAME_HANDLERS = {"ping": _on_ping, "call": _on_call, "cancel": _on_cancel}
 
     async def _finish_call(self, ws, frame: dict[str, Any], wait) -> None:
         # The handler body runs in the dispatcher's pool; this coroutine only

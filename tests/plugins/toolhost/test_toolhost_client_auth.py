@@ -40,14 +40,12 @@ def toolhost(tmp_path, monkeypatch):
         sys.path.remove(str(PLUGIN_DIR))
 
 
-def _client(toolhost, tmp_path):
+def _client(toolhost, tmp_path, **overrides):
     cfg = toolhost.HostConfig(
-        ws_url="wss://gw.example/api/plugins/local-run/ws", token="t",
-        device_id="dev-1", device_name="laptop", state_dir=tmp_path / "state",
+        ws_url="wss://gw.example/api/plugins/local-run/ws",
+        device_id="dev-1", device_name="laptop", state_dir=tmp_path / "state", **overrides,
     )
-    client = toolhost.ToolhostClient(cfg, host_version="0-test")
-    # Reconnect sleeps would only slow the loop-exit assertions down.
-    return client
+    return toolhost.ToolhostClient(cfg, host_version="0-test")
 
 
 def _failing_connect(toolhost, monkeypatch, exc_factory):
@@ -98,8 +96,8 @@ def launch(toolhost, monkeypatch):
     from tools.process_registry import process_registry
     from toolhost import __main__ as toolhost_main
 
-    monkeypatch.setenv("LOCALRUN_WS_URL", "wss://gw.example/api/plugins/local-run/ws?ticket=t-1")
-    monkeypatch.setenv("LOCALRUN_TOKEN", "plugin-secret")
+    monkeypatch.setenv("LOCALRUN_WS_URL", "wss://gw.example/api/plugins/local-run/ws")
+    monkeypatch.setenv("LOCALRUN_WS_TICKET", "t-1")
     monkeypatch.setenv("LOCALRUN_WS_HEADERS", '{"Authorization": "Bearer oauth-secret"}')
     monkeypatch.setenv("LOCALRUN_TRANSPORT", "ws")
     events: list = []
@@ -119,17 +117,55 @@ def test_main_maps_auth_rejection_to_exit_75(toolhost, launch, monkeypatch, caps
 
 
 def test_main_removes_credentials_before_tools_can_read_them(toolhost, launch, monkeypatch):
-    """Tool children inherit os.environ; the model must not be able to print the token."""
+    """Tool children inherit os.environ; the model must not be able to print the session or ticket."""
     seen: dict = {}
+    keys = ("LOCALRUN_WS_TICKET", "LOCALRUN_WS_HEADERS", "LOCALRUN_WS_URL")
 
     def run_forever(self):
-        seen["config"] = (self.config.token, self.config.ws_headers, self.config.ws_url)
-        seen["env"] = {k: os.environ.get(k) for k in ("LOCALRUN_TOKEN", "LOCALRUN_WS_HEADERS", "LOCALRUN_WS_URL")}
+        seen["config"] = (self.config.ws_ticket, self.config.ws_headers, self.config.ws_url)
+        seen["env"] = {k: os.environ.get(k) for k in keys}
 
     monkeypatch.setattr(toolhost.ToolhostClient, "run_forever", run_forever)
     assert launch.main([]) == 0
-    assert seen["config"][0] == "plugin-secret" and seen["config"][1] == {"Authorization": "Bearer oauth-secret"}
-    assert seen["env"] == {"LOCALRUN_TOKEN": None, "LOCALRUN_WS_HEADERS": None, "LOCALRUN_WS_URL": None}
+    assert seen["config"][0] == "t-1" and seen["config"][1] == {"Authorization": "Bearer oauth-secret"}
+    assert seen["env"] == dict.fromkeys(keys)
+
+
+def test_main_without_a_local_channel_declines_every_prompt(toolhost, launch, monkeypatch):
+    """A ToolHost the Desktop did not spawn (no LOCALRUN_PROMPT_NONCE) has nobody to ask."""
+    seen: dict = {}
+
+    def run_forever(self):
+        seen["answer"] = self.prompts.ask("consent", {"title": "t", "description": "d"})
+        seen["confirm"] = self.prompts.confirm
+
+    monkeypatch.setenv("LOCALRUN_CONFIRM", "all")
+    monkeypatch.setattr(toolhost.ToolhostClient, "run_forever", run_forever)
+    assert launch.main([]) == 0
+    assert seen == {"answer": None, "confirm": "all"}
+
+
+def test_the_ticket_rides_the_subprotocol_never_the_url(toolhost, tmp_path, monkeypatch):
+    offered: list = []
+
+    async def fake_connect(uri, **kwargs):
+        offered.append((uri, kwargs.get("subprotocols"), kwargs.get("additional_headers")))
+        raise _status(403)
+
+    monkeypatch.setattr(toolhost, "connect", fake_connect)
+    client = _client(toolhost, tmp_path, ws_ticket="tkt-1", ws_headers={"Cookie": "s=1"})
+    with pytest.raises(toolhost.HandshakeRefused):
+        asyncio.run(client._run())
+    assert offered == [("wss://gw.example/api/plugins/local-run/ws",
+                        ["hermes-gateway-v1", "hermes-gateway-ticket.tkt-1"], [("Cookie", "s=1")])]
+
+
+def test_a_ticketed_session_never_redials_in_process(toolhost, tmp_path, monkeypatch):
+    calls = _failing_connect(toolhost, monkeypatch, lambda n: OSError("network down"))
+    client = _client(toolhost, tmp_path, ws_ticket="tkt-1")
+    with pytest.raises(toolhost.TicketSpent):
+        asyncio.run(client._run())
+    assert len(calls) == 1
 
 
 def test_main_recovers_checkpointed_processes_before_the_first_hello(toolhost, launch, monkeypatch):
