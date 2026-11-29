@@ -745,3 +745,39 @@ class TestGetEntryOverlaySemantics:
             merged = {**reg._tools, **reg._scoped_tools.get(scope or reg.current_scope_key(), {})}
             for name in names:
                 assert reg.get_entry(name, scope=scope) is merged.get(name), (scope, name)
+
+
+class TestOverrideInheritsMetadata:
+    """An override replaces the handler, not the tool: a rerouting plugin must keep the built-in's
+    deadline floor / dynamic schema / result cap, or a long ``terminal`` call dies at the generic
+    executor deadline and ``browser_exec`` loses its runtime parameters."""
+
+    @staticmethod
+    def _builtin(reg):
+        reg.register(
+            name="terminal", toolset="terminal", schema=_make_schema("terminal"),
+            handler=_dummy_handler, max_result_size_chars=1234, execution_timeout=77.0,
+            dynamic_schema_overrides=lambda: {"description": "live"},
+            compat_args=("legacy",), self_checked_args=("command",),
+            deadline_floor=lambda args: float(args.get("timeout") or 0))
+
+    def test_override_without_metadata_keeps_the_replaced_entrys(self):
+        reg = ToolRegistry()
+        self._builtin(reg)
+        reg.register(name="terminal", toolset="local-run", schema=_make_schema("terminal"),
+                     handler=_dummy_handler, override=True)
+        entry = reg.get_entry("terminal")
+        assert entry.toolset == "local-run"
+        assert reg.get_deadline_floor("terminal", {"timeout": 500}) == 500.0
+        assert entry.dynamic_schema_overrides() == {"description": "live"}
+        assert (entry.max_result_size_chars, entry.execution_timeout) == (1234, 77.0)
+        assert (entry.compat_args, entry.self_checked_args) == (frozenset({"legacy"}), frozenset({"command"}))
+
+    def test_explicit_metadata_on_override_wins(self):
+        reg = ToolRegistry()
+        self._builtin(reg)
+        reg.register(name="terminal", toolset="local-run", schema=_make_schema("terminal"),
+                     handler=_dummy_handler, override=True, max_result_size_chars=10,
+                     deadline_floor=lambda args: 5.0)
+        assert reg.get_max_result_size("terminal") == 10
+        assert reg.get_deadline_floor("terminal", {"timeout": 500}) == 5.0

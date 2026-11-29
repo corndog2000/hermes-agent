@@ -243,6 +243,16 @@ class ToolEntry:
     deadline_floor: Optional[Callable] = None
 
 
+def _inherit_metadata(existing: Optional[ToolEntry], given: dict) -> dict:
+    """Per-call metadata an override keeps from the entry it replaces when the caller leaves it
+    unset (None / empty): a plugin that reroutes ``terminal`` replaces the handler, not the tool,
+    so the built-in's deadline floor, dynamic schema and result cap still describe one call."""
+    if existing is None:
+        return given
+    return {key: getattr(existing, key) if value is None or value == frozenset() else value
+            for key, value in given.items()}
+
+
 class _PluginOverridePolicy:
     """Identity-bearing authorization record for one plugin generation."""
 
@@ -847,7 +857,9 @@ class ToolRegistry:
         deadline_floor: Callable | None = None):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
-        browser backend); without it, cross-toolset shadowing is rejected."""
+        browser backend); without it, cross-toolset shadowing is rejected. An override inherits
+        the replaced entry's per-call metadata (deadline floor, dynamic schema, result cap, arg
+        sets, execution timeout) for every field it leaves unset."""
         # Reject malformed schemas at registration, not at request time: a non-dict
         # ``parameters`` (e.g. a list) serializes into every provider request and 400s the
         # whole turn far from the offending plugin. Failing here names the culprit instead.
@@ -904,14 +916,16 @@ class ToolRegistry:
                         "replacement is intentional, or deregister the existing tool first.",
                         name, toolset, existing.toolset)
                     return
+            metadata = dict(
+                max_result_size_chars=max_result_size_chars, execution_timeout=execution_timeout,
+                dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
+                self_checked_args=frozenset(self_checked_args), deadline_floor=deadline_floor)
+            if override:
+                metadata = _inherit_metadata(existing, metadata)
             target[name] = ToolEntry(
                 name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
                 requires_env=requires_env or [], is_async=is_async,
-                description=description or schema.get("description", ""), emoji=emoji,
-                max_result_size_chars=max_result_size_chars, execution_timeout=execution_timeout,
-                dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
-                self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor)
+                description=description or schema.get("description", ""), emoji=emoji, **metadata)
             self._generation += 1
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:
